@@ -92,7 +92,7 @@ SQLiteConnection >> addChild: anObject [
 
 { #category : 'switches' }
 SQLiteConnection >> allowAttach: anInteger [
-	"Allow ATTACH and VACUUM INTO of up to anInteger databases (at most 10), and the creation and writing of attached files; 0 restores the hardening.  The only switch of ATTACH: the plugin keeps the #attached limit at most anInteger, and limits: never changes it"
+	"Allow ATTACH and VACUUM INTO of up to anInteger databases (at most 10), and the creation and writing of attached files.  0 refuses every new ATTACH of a file and VACUUM INTO again (a statement prepared before is prepared again at its next step, and refused), but the databases already attached stay attached, readable and writable, until DETACH, close or reopen: DETACH them first to restore the hardening completely.  The only switch of ATTACH: the plugin keeps the #attached limit at most anInteger, and limits: never changes it"
 
 	(anInteger isInteger and: [ anInteger between: 0 and: 10 ]) ifFalse: [
 		^ SQLiteArgumentError signal: 'allowAttach: takes 0 to 10' value: anInteger ].
@@ -106,7 +106,10 @@ SQLiteConnection >> allowAttach: anInteger [
 SQLiteConnection >> applySettings [
 	"Apply my limits' SQL limits (the one record of the limits in effect: limits: and limitAt:put: both write it; never #attached), then the switches set since open (allowAttach: among them), then the #attached limit set under allowAttach:'s grant (inside critical:)"
 
-	limits sqlLimits doWithIndex: [ :value :i | value ifNotNil: [ self primSetLimit: i - 1 value: (value min: SmallInteger maxVal) ] ].
+	limits sqlLimits doWithIndex: [ :value :i |
+		"#attached is allowAttach:'s, whatever the limits hold"
+		((SQLitePrimitives limitNames at: i) ~= #attached and: [ value notNil ]) ifTrue: [
+			self primSetLimit: i - 1 value: (value min: SmallInteger maxVal) ] ].
 	settings keysAndValuesDo: [ :key :setting | setting first = #config ifTrue: [ self primDbConfig: setting second value: setting third ] ].
 	settings at: #attached ifPresent: [ :setting | self primSetLimit: setting second value: setting third ]
 ]
@@ -498,7 +501,7 @@ SQLiteConnection >> limits [
 
 { #category : 'limits' }
 SQLiteConnection >> limits: anSQLiteLimits [
-	"Take a copy of anSQLiteLimits and apply its SQL limits: a nil one goes back to the plugin's value at open.  It replaces every limit set before (limitAt:put: included), now and at reopen"
+	"Take a copy of anSQLiteLimits and apply its SQL limits: a nil one goes back to the plugin's value at open.  It replaces every limit set before (limitAt:put: included), now and at reopen, except #attached, which only allowAttach: and limitAt: #attached put: set"
 
 	| new |
 	new := anSQLiteLimits copy.
@@ -1338,7 +1341,7 @@ SQLiteConnection >> with: aConnection critical: aBlock [
 
 { #category : 'private' }
 SQLiteConnection >> holdsTransactionLock [
-	"Inside critical, after a busy answer inside a transaction: whether my transaction holds a lock (sqlite3_txn_state READ or WRITE: it has read or written).  SQLite gives back a lock that a busy statement failed to complete (unlockBtreeIfUnused), so NONE here is the state before the call: the transaction holds nothing another connection waits for, and a retry can succeed.  A statement that locked one schema and then was busy on another (an attached database) holds a lock: no retry.  When the state cannot be read, true"
+	"Inside critical, after a busy answer inside a transaction: whether my transaction holds a lock (sqlite3_txn_state READ or WRITE: it has read or written).  SQLite gives back a lock that a busy statement failed to complete (unlockBtreeIfUnused), so for a statement on one schema NONE here is the state before the call: the transaction holds nothing another connection waits for, and a retry can succeed.  Two first statements hold a lock here although the state was NONE before the call, and are not retried: a statement that locked one schema and then was busy on another (an attached database), and a changeset apply busy on its write (it read the tables first; in DELETE mode a retry would deadlock with the other connection's COMMIT, which waits for that read lock).  When the state cannot be read, true"
 
 	| answer |
 	answer := SQLitePrimitives primConnectionInfo: handle.

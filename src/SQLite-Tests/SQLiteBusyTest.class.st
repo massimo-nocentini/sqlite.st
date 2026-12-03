@@ -1,5 +1,5 @@
 "
-I test busy databases with two connections on one file in one image: a holder process commits after a Delay and the waiting insert succeeds through the retry; `busyTimeout: 0` signals `SQLiteBusy` at once; two deferred transactions that both read and then write deadlock, and one of them signals `SQLiteBusy` with `mustRollback` at once while the other commits; the first read of a transaction, which holds no lock yet, is retried while a writer commits; a write on a stale WAL snapshot (517) is never retried; an `INSERT ... RETURNING` whose commit is busy delivers each row once.
+I test busy databases with two connections on one file in one image: a holder process commits after a Delay and the waiting insert succeeds through the retry; `busyTimeout: 0` signals `SQLiteBusy` at once; two deferred transactions that both read and then write deadlock, and one of them signals `SQLiteBusy` with `mustRollback` at once while the other commits; the first read of a transaction, which holds no lock yet, is retried while a writer commits; an `apply:` as the first statement of `transaction:` is not retried (it holds its read lock when its write is busy), and in `immediateTransaction:` it waits and applies; a write on a stale WAL snapshot (517) is never retried; an `INSERT ... RETURNING` whose commit is busy delivers each row once.
 
 Every wait is bounded (`wait:`), and the processes I fork end in `ensure:` blocks.
 "
@@ -183,6 +183,51 @@ SQLiteBusyTest >> testFirstReadInTransactionIsRetried [
 	self assert: Time millisecondClockValue - start >= 150.
 	self wait: done.
 	self assert: (second valueOf: 'SELECT count(*) FROM t') equals: 4
+]
+
+{ #category : 'tests' }
+SQLiteBusyTest >> testApplyInTransactionIsNotRetried [
+	"An apply: that is the first statement of a deferred transaction reads the tables before it writes, and keeps that read lock when its write is busy: it is not retried (SQLiteBusy with mustRollback at once; in DELETE mode a retry would deadlock with the holder's COMMIT), although the transaction state was NONE before the call.  In immediateTransaction:, whose BEGIN is retried, it waits and applies"
+
+	| changeset holding release done start |
+	first execute: 'CREATE TABLE p(k PRIMARY KEY, v)'.
+	changeset := first trackChangesDuring: [ first execute: 'INSERT INTO p VALUES (1, ''one'')' ].
+	first execute: 'DELETE FROM p'.
+	second busyTimeout: 3000.
+	"second reads the schema now: the busy answer then comes from the apply, not from a prepare"
+	self assert: (second valueOf: 'SELECT count(*) FROM p') equals: 0.
+	#( #transaction: #immediateTransaction: ) do: [ :form |
+		holding := Semaphore new.
+		release := Semaphore new.
+		done := Semaphore new.
+		[
+		[
+		first immediateTransaction: [
+			first execute: 'INSERT INTO t VALUES (1)'.
+			holding signal.
+			release waitTimeoutMilliseconds: 5000 ] ] ensure: [ done signal ] ] fork.
+		self wait: holding.
+		start := Time millisecondClockValue.
+		form = #transaction:
+			ifTrue: [
+				[
+				self
+					should: [ second transaction: [ second apply: changeset ] ]
+					raise: SQLiteBusy
+					withExceptionDo: [ :error |
+						self assert: error reason equals: #busy.
+						self assert: error mustRollback ].
+				self assert: Time millisecondClockValue - start < 1000.
+				self deny: second isInTransaction ] ensure: [
+					release signal.
+					self wait: done ].
+				self assert: (second valueOf: 'SELECT count(*) FROM p') equals: 0 ]
+			ifFalse: [
+				[ (Delay forMilliseconds: 200) wait. release signal ] fork.
+				second immediateTransaction: [ second apply: changeset ].
+				self assert: Time millisecondClockValue - start >= 150.
+				self wait: done.
+				self assert: (second valueOf: 'SELECT v FROM p WHERE k = 1') equals: 'one' ] ]
 ]
 
 { #category : 'tests' }

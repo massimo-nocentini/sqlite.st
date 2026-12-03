@@ -134,6 +134,9 @@ SQLiteUnavailableTest >> testLimitsWork [
 	"ATTACH is a connection's allowAttach:, never a limit (docs-api-6)"
 	self should: [ limits limitAt: #attached put: 2 ] raise: SQLiteArgumentError.
 	limits limitAt: #attached put: nil.
+	"sqlLimits answers a copy: changing it cannot put an #attached into the limits"
+	limits sqlLimits at: (SQLitePrimitives limitNames indexOf: #attached) put: 5.
+	self assert: (limits limitAt: #attached) isNil.
 	self assert: (strict limitAt: #parserDepth) equals: 100.
 	self assert: strict timeout equals: 1000.
 	self assert: SQLite defaultLimits equals: SQLiteLimits default

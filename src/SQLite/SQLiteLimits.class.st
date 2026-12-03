@@ -191,9 +191,9 @@ SQLiteLimits >> rowsPerBatch: anInteger [
 
 { #category : 'accessing' }
 SQLiteLimits >> sqlLimits [
-	"The SQL limits by the index of SQLitePrimitives limitNames (nil: the plugin's value at open)"
+	"A copy of the SQL limits by the index of SQLitePrimitives limitNames (nil: the plugin's value at open); limitAt:put: changes them, and #attached stays nil"
 
-	^ sqlLimits
+	^ sqlLimits copy
 ]
 
 { #category : 'accessing' }
