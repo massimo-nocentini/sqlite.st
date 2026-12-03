@@ -38,7 +38,7 @@ SQLiteSessionTest >> setUp [
 
 { #category : 'tests' }
 SQLiteSessionTest >> testApplyCutByATimeoutLeavesNothing [
-	| source target changeset count |
+	| source target changeset count rolledBack |
 	count := self size: 100000.
 	source := self memory.
 	source execute: 'CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT)'.
@@ -53,7 +53,7 @@ SQLiteSessionTest >> testApplyCutByATimeoutLeavesNothing [
 	target timeout: 10 seconds.
 	self assert: (target valueOf: 'SELECT count(*) FROM big') equals: 0.
 	self deny: target isInTransaction.
-	"inside a transaction: the apply's own savepoint is rolled back, the transaction stays, and transaction: rolls it back"
+	"inside a transaction: when the cut lands in one of the apply's reads, its own savepoint is rolled back, the transaction stays, and transaction: rolls it back; when it lands in one of its writes, SQLite rolls the whole transaction back, as for any cut write (transactionRolledBack).  Where it lands depends on the time: both happen on WebAssembly (lane 88).  Either way nothing is left"
 	target timeout: (Duration milliSeconds: 1).
 	self
 		should: [
@@ -61,8 +61,10 @@ SQLiteSessionTest >> testApplyCutByATimeoutLeavesNothing [
 				target execute: 'INSERT INTO big VALUES (0, ''before'')'.
 				target apply: changeset ] ]
 		raise: SQLiteTimeout
-		withExceptionDo: [ :error | self deny: error transactionRolledBack ].
+		withExceptionDo: [ :error | rolledBack := error transactionRolledBack ].
+	self assert: (#( true false ) includes: rolledBack).
 	target timeout: 10 seconds.
+	self deny: target isInTransaction.
 	self assert: (target valueOf: 'SELECT count(*) FROM big') equals: 0.
 	self assert: (target apply: changeset) equals: 0.
 	self assert: (target valueOf: 'SELECT count(*) FROM big') equals: count

@@ -988,7 +988,7 @@ SQLiteConnection >> apply: aChangeset [
 
 { #category : 'sessions' }
 SQLiteConnection >> apply: aChangeset policy: aPolicy [
-	"Apply aChangeset (a SQLiteChangeset, or the ByteArray of one) with the conflict policy aPolicy, in C: no Smalltalk runs inside the apply, and my timeout bounds it (a cut apply leaves nothing).  aPolicy logs the conflicts (its log).  Answer the number of conflicts seen; a policy that aborts signals a SQLiteError with the code 4 (ABORT), and nothing is applied"
+	"Apply aChangeset (a SQLiteChangeset, or the ByteArray of one) with the conflict policy aPolicy, in C: no Smalltalk runs inside the apply, and my timeout bounds it (a cut apply leaves nothing; inside a transaction, a cut that lands in one of its writes rolls the whole transaction back, as for any cut write: see the transactionRolledBack of the error).  aPolicy logs the conflicts (its log).  Answer the number of conflicts seen; a policy that aborts signals a SQLiteError with the code 4 (ABORT), and nothing is applied"
 
 	| bytes |
 	bytes := (aChangeset isKindOf: SQLiteChangeset)
