@@ -1,5 +1,5 @@
 "
-I test sqlite.st without the `SQLitePlugin`: the test hook `#pluginMissing` hides it, so I run with and without the plugin. Every entry that needs SQLite signals `SQLiteUnavailable` before it touches anything; `SQLiteLimits` and `SQLiteValues` work. The protocol test needs the plugin (it pretends another protocol).
+I test sqlite.st without the `SQLitePlugin`: the test hook `#pluginMissing` hides it, so I run with and without the plugin. Every entry that needs SQLite signals `SQLiteUnavailable` before it touches anything, the looping ones (transactions, `execute:withAll:`, `executeMany:`, cursors, the busy retry, the bounded wait for a connection) at once, within my time limit of 2 seconds; `SQLiteLimits` and `SQLiteValues` work. The protocol test needs the plugin (it pretends another protocol), and so does the test of a connection held by another process.
 "
 Class {
 	#name : 'SQLiteUnavailableTest',
@@ -46,6 +46,65 @@ SQLiteUnavailableTest >> testFacade [
 	self assertUnavailable: [ SQLite persistence ].
 	self assertUnavailable: [ SQLite host ].
 	self assertUnavailable: [ SQLitePrimitives ensureAvailable ]
+]
+
+{ #category : 'tests' }
+SQLiteUnavailableTest >> testConnections [
+	| connection |
+	self assertUnavailable: [ SQLite memory ].
+	self assertUnavailable: [ SQLite open: 'x.db' ].
+	self assertUnavailable: [ SQLite open: 'x.db' options: #( #readOnly ) ].
+	self assertUnavailable: [ SQLite open: 'x.db' do: [ :db | self fail ] ].
+	self assertUnavailable: [ SQLite openUntrusted: 'x.db' ].
+	self assertUnavailable: [ SQLite openUntrusted: 'x.db' do: [ :db | self fail ] ].
+	"an object of the API made without the plugin"
+	connection := SQLiteConnection new.
+	self assertUnavailable: [ connection execute: 'SELECT 1' ].
+	self assertUnavailable: [ connection execute: 'SELECT ?' with: #( 1 ) ].
+	self assertUnavailable: [ connection valueOf: 'SELECT 1' ].
+	self assertUnavailable: [ connection query: 'SELECT 1' ].
+	self assertUnavailable: [ connection rowsOf: 'SELECT 1' ].
+	self assertUnavailable: [ connection prepare: 'SELECT 1' ].
+	self assertUnavailable: [ connection info ].
+	self assertUnavailable: [ connection limitAt: #length put: 10 ].
+	self assertUnavailable: [ connection reopen ].
+	"looping entries give up at once"
+	self assertUnavailable: [ connection transaction: [ self fail ] ].
+	self assertUnavailable: [ connection immediateTransaction: [ self fail ] ].
+	self assertUnavailable: [ connection execute: 'INSERT INTO t VALUES (?)' withAll: #( #( 1 ) #( 2 ) ) ].
+	self assertUnavailable: [ connection query: 'SELECT 1' do: [ :row | self fail ] ].
+	self assertUnavailable: [ connection critical: [ self fail ] ]
+]
+
+{ #category : 'tests' }
+SQLiteUnavailableTest >> testConnectionsOfThePlugin [
+	"A connection opened with the plugin, then hidden: every use, loops and the wait for the connection included, gives up at once"
+
+	| db statement cursor holder inside |
+	SQLitePrimitives clearTestHooks.
+	self requirePlugin.
+	db := SQLite memory.
+	[
+	db busyTimeout: 5000.
+	db execute: 'CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)'.
+	statement := db prepare: 'INSERT INTO t VALUES (?)'.
+	db limits: (db limits rowsPerBatch: 1; yourself).
+	cursor := db query: 'SELECT x FROM t'.
+	cursor next.
+	inside := Semaphore new.
+	holder := [ db transaction: [ inside signal. Processor activeProcess suspend ] ] newProcess.
+	holder resume.
+	self deny: (inside waitTimeoutMilliseconds: 1000).
+	SQLitePrimitives testHook: #pluginMissing value: true.
+	self assertUnavailable: [ db valueOf: 'SELECT 1' ].
+	self assertUnavailable: [ db transaction: [ self fail ] ].
+	self assertUnavailable: [ statement executeMany: #( #( 1 ) #( 2 ) ) ].
+	self assertUnavailable: [ statement execute ].
+	self assertUnavailable: [ cursor do: [ :row | ] ].
+	self assertUnavailable: [ db critical: [ self fail ] ] ] ensure: [
+		SQLitePrimitives clearTestHooks.
+		holder ifNotNil: [ holder terminate ].
+		db close ]
 ]
 
 { #category : 'tests' }

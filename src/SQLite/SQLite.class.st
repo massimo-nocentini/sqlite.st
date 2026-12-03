@@ -3,7 +3,10 @@ I am the facade of sqlite.st, on my class side: SQLite 3.54.1, run in C by the `
 
 - availability: `isAvailable`, `pluginInfo` (a Dictionary of the plugin's information, or nil), `version`, `host` (`#native`, `#node` or `#web`), `persistence` (`#durable`, `#noFsync` on the node VM, `#onImageSave` on the web VM);
 - the plugin: `statistics` (a Dictionary of its counters), `heapLimit` and `heapLimit:` (SQLite's process-wide hard heap limit, at most 1 GiB natively and 64 MiB on WebAssembly), `releaseAll` (closes every connection of the plugin);
-- `defaultLimits` and `defaultLimits:`: the `SQLiteLimits` a new connection copies.
+- `defaultLimits` and `defaultLimits:`: the `SQLiteLimits` a new connection copies;
+- connections (`SQLiteConnection`): `memory` (a new in-memory database), `open:` (a file, created when missing: a String path, relative to the image's working directory, or a FileReference; `':memory:'`, `''` and `file:` URIs as they are), `open:options:` (`#readOnly`, `#uri`, `#noFollow`, `#dotfileLocks`), `open:do:` (closed at the end), `openUntrusted:` and `openUntrusted:do:` (read-only, `SQLiteLimits strict`, `PRAGMA cell_size_check` and a `quick_check` before use, for files from elsewhere).
+
+Quitting the image closes every open connection (I am registered with the SessionManager); saving it without quitting closes nothing.
 
 Without the plugin `isAvailable` is false, `pluginInfo` nil, and everything else signals `SQLiteUnavailable`.
 "
@@ -17,6 +20,80 @@ Class {
 	#package : 'SQLite',
 	#tag : 'Core'
 }
+
+{ #category : 'system startup' }
+SQLite class >> initialize [
+	"Close the open connections when the image quits"
+
+	SessionManager default registerUserClassNamed: self name
+]
+
+{ #category : 'connections' }
+SQLite class >> memory [
+	"A new connection on a new in-memory database"
+
+	^ self open: ':memory:'
+]
+
+{ #category : 'connections' }
+SQLite class >> open: aPath [
+	"A new connection on the database file aPath (a String or a FileReference), created when it is missing"
+
+	^ self open: aPath options: #(  )
+]
+
+{ #category : 'connections' }
+SQLite class >> open: aPath do: aBlock [
+	"Evaluate aBlock with a new connection on aPath, closed at the end (also on an error or a non-local return)"
+
+	| connection |
+	connection := self open: aPath.
+	^ [ aBlock value: connection ] ensure: [ connection close ]
+]
+
+{ #category : 'connections' }
+SQLite class >> open: aPath options: anArray [
+	"A new connection on aPath with the options of anArray: #readOnly (else read-write and created when missing), #uri (aPath is a file: URI; implied by a String that begins with file:), #noFollow (refuse a symbolic link), #dotfileLocks (lock with a <db>.lock directory, which works across processes on the node VM too; every lock is then exclusive; not on Windows)"
+
+	^ SQLiteConnection open: aPath options: anArray limits: self defaultLimits
+]
+
+{ #category : 'connections' }
+SQLite class >> openUntrusted: aPath [
+	"A new read-only connection on a file from elsewhere: SQLiteLimits strict, PRAGMA cell_size_check=ON, and PRAGMA quick_check, whose any answer but ok closes it and signals SQLiteCorrupt"
+
+	| connection answer |
+	connection := SQLiteConnection open: aPath options: #( #readOnly ) limits: SQLiteLimits strict.
+	[
+	connection execute: 'PRAGMA cell_size_check=ON'.
+	answer := [ connection valueOf: 'PRAGMA quick_check' ]
+		          on: SQLiteError
+		          do: [ :error | error return: error messageText ].
+	answer = 'ok' ifFalse: [ (SQLiteCorrupt new setCode: 11 extendedCode: 11) signal: 'quick_check of an untrusted file: ' , answer asString ] ]
+		ifCurtailed: [ connection close ].
+	^ connection
+]
+
+{ #category : 'connections' }
+SQLite class >> openUntrusted: aPath do: aBlock [
+	"Evaluate aBlock with openUntrusted: aPath, closed at the end"
+
+	| connection |
+	connection := self openUntrusted: aPath.
+	^ [ aBlock value: connection ] ensure: [ connection close ]
+]
+
+{ #category : 'system startup' }
+SQLite class >> shutDown: quitting [
+	"Close every open connection when the image quits: a clean close checkpoints a WAL and removes its -wal and -shm files"
+
+	quitting ifTrue: [ SQLiteRegistry closeAll ]
+]
+
+{ #category : 'system startup' }
+SQLite class >> unload [
+	SessionManager default unregisterClassNamed: self name
+]
 
 { #category : 'limits' }
 SQLite class >> defaultLimits [
@@ -97,6 +174,7 @@ SQLite class >> releaseAll [
 
 	| answer |
 	SQLitePrimitives ensureAvailable.
+	SQLiteRegistry forgetAll: #released.
 	answer := SQLitePrimitives primReleaseAll.
 	answer sqliteFailed ifTrue: [ ^ answer signal ].
 	^ answer

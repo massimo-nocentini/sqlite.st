@@ -79,6 +79,20 @@ SQLitePackageTest >> testExtensionsAreOurs [
 ]
 
 { #category : 'tests' }
+SQLitePackageTest >> testPharoProtocols [
+	"What the packages rely on exists in this image (Pharo 12 to 15): Mutex>>tryEnterCritical:ifLocked: (the bounded wait for a connection; Mutex has no critical:ifLocked:), the FinalizationRegistry, the SessionManager, the semaphore wait with a timeout of the tests"
+
+	self assert: (Mutex canUnderstand: #tryEnterCritical:ifLocked:).
+	self assert: (FinalizationRegistry canUnderstand: #add:finalizer:).
+	self assert: (FinalizationRegistry canUnderstand: #remove:ifAbsent:).
+	self assert: (SessionManager canUnderstand: #registerUserClassNamed:).
+	self assert: (SessionManager canUnderstand: #unregisterClassNamed:).
+	self assert: (Semaphore canUnderstand: #waitTimeoutMilliseconds:).
+	self assert: (Date class canUnderstand: #year:month:day:).
+	self assert: (Time class canUnderstand: #hour:minute:second:nanoSecond:)
+]
+
+{ #category : 'tests' }
 SQLitePackageTest >> testNilStyle [
 	"nil is tested with ifNil: and ifNotNil:, never compared, and isNil and notNil do not choose a branch"
 

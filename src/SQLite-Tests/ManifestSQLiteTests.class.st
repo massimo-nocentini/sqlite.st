@@ -3,7 +3,8 @@ The package SQLite-Tests: the tests of sqlite.st. Those that need the `SQLitePlu
 
 - `SQLitePrimitiveContractTest`: the layouts and argument checks of the 34 primitives, and the statuses `-7`, `-8` and `-10`;
 - `SQLiteUnavailableTest`: every entry without the plugin;
-- `SQLitePackageTest`: the packages themselves (comments, names, extensions, the selectors of Pharo's regular expressions).
+- `SQLitePackageTest`: the packages themselves (comments, names, extensions, the selectors of Pharo's regular expressions, the protocols of Pharo they rely on);
+- `SQLiteOpenTest`, `SQLiteValuesTest`, `SQLiteStatementTest`, `SQLiteCursorTest`, `SQLiteTransactionTest`, `SQLiteTimeoutTest`, `SQLiteBusyTest`, `SQLiteConcurrencyTest`, `SQLiteLifecycleTest`, `SQLitePersistenceTest`: connections, values, statements and scripts, cursors and rows, transactions, timeouts and time slices, busy databases, processes, the lifecycle and image restarts, files and WAL.
 
 Every statement of the tests has an explicit timeout, every wait is bounded and every retry loop has a deadline, so that no test can run unbounded (the test watchdog of Pharo cannot stop a test inside a primitive).
 "

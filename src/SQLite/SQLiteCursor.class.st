@@ -1,0 +1,235 @@
+"
+I read the rows of a statement, a batch at a time: each batch is one call of the plugin, with a new Array of values, turned into `SQLiteRow`s before any block of the user runs. Between two batches the image runs; after a batch that the time slice ended I yield to the other processes. My connection's Mutex is held for one batch at a time, not across the user's blocks: another process may use the connection between two batches.
+
+- `next` (a row, or nil at the end), `atEnd`, `do:`, `collect:`, `select:`, `reject:`, `detect:ifNone:`, `inject:into:` (each closes me at the end, also on an error or an early exit), `upToEnd` (an Array), `rowCount` (the rows delivered so far), `columnNames`, `close`.
+
+At the end of the rows, or at `close`, my statement goes back to the connection's cache (or is reset, or released, when I own it). A cursor left open keeps its statement in the middle of its rows, and so the connection's read transaction: another connection's COMMIT is then busy until I am closed or collected.
+
+The time slice lets the image run between batches; the statement's timeout (none by default) cuts it inside SQLite (`SQLiteTimeout`). A statement reset or bound again under me (from another process) makes my next batch signal `SQLiteMisuse`; SQLite preparing the statement again with other columns gives the later rows the new ones. In the text mode `#strict` invalid UTF-8 ends me with `SQLiteTextError`.
+"
+Class {
+	#name : 'SQLiteCursor',
+	#superclass : 'Object',
+	#instVars : [
+		'statement',
+		'connection',
+		'returnTo',
+		'rows',
+		'position',
+		'atEnd',
+		'closed',
+		'rowCount',
+		'execution',
+		'started',
+		'sliced',
+		'columns'
+	],
+	#category : 'SQLite-Core',
+	#package : 'SQLite',
+	#tag : 'Core'
+}
+
+{ #category : 'instance creation' }
+SQLiteCursor class >> on: aStatement returningTo: aCacheOrSymbol [
+	"A cursor on the rows of aStatement, which goes back to aCacheOrSymbol at the end: a SQLiteStatementCache, #keep (reset) or #release"
+
+	^ self new setStatement: aStatement returningTo: aCacheOrSymbol
+]
+
+{ #category : 'testing' }
+SQLiteCursor >> atEnd [
+	"Whether no row follows (fetching the next batch when needed)"
+
+	[ position < rows size ] whileFalse: [
+		atEnd ifTrue: [ ^ true ].
+		self fetchBatch ].
+	^ false
+]
+
+{ #category : 'lifecycle' }
+SQLiteCursor >> close [
+	"Stop reading: my statement goes back (reset) to the cache, or is reset or released"
+
+	closed ifTrue: [ ^ self ].
+	closed := true.
+	atEnd := true.
+	rows := #(  ).
+	position := 0.
+	self giveBackStatement
+]
+
+{ #category : 'enumerating' }
+SQLiteCursor >> collect: aBlock [
+	"An Array of the values of aBlock for each row"
+
+	| results |
+	results := OrderedCollection new.
+	self do: [ :row | results add: (aBlock value: row) ].
+	^ results asArray
+]
+
+{ #category : 'accessing' }
+SQLiteCursor >> columnNames [
+	"The names of the columns of my rows"
+
+	columns ifNil: [ statement ifNotNil: [ :s | columns := s columns ] ].
+	^ columns
+		  ifNil: [ #(  ) ]
+		  ifNotNil: [ :known | known names ]
+]
+
+{ #category : 'enumerating' }
+SQLiteCursor >> detect: aBlock ifNone: noneBlock [
+	"The first row for which aBlock is true (I am closed at once), else the value of noneBlock"
+
+	self do: [ :row | (aBlock value: row) ifTrue: [ ^ row ] ].
+	^ noneBlock value
+]
+
+{ #category : 'enumerating' }
+SQLiteCursor >> do: aBlock [
+	"Evaluate aBlock with each row; close me at the end, also on an error or a non-local return"
+
+	[ [ self next ifNil: [ false ] ifNotNil: [ :row | aBlock value: row. true ] ] whileTrue ] ensure: [ self close ]
+]
+
+{ #category : 'private' }
+SQLiteCursor >> fetchBatch [
+	"The next batch of rows (inside my connection's Mutex for this batch only); yield after one the time slice ended"
+
+	closed ifTrue: [ ^ SQLiteClosed signalReason: #closed ].
+	sliced := false.
+	[
+	connection critical: [
+		statement checkUsable.
+		connection checkTransaction.
+		started
+			ifTrue: [ self fetchFromPlugin ]
+			ifFalse: [
+				started := true.
+				statement isReturningWrite
+					ifTrue: [
+						rows := statement drainRowsInTransaction.
+						position := 0.
+						atEnd := true ]
+					ifFalse: [ self fetchFromPlugin ] ] ] ] ifCurtailed: [ self close ].
+	atEnd ifTrue: [ self giveBackStatement ].
+	sliced ifTrue: [ Processor yield ]
+]
+
+{ #category : 'private' }
+SQLiteCursor >> fetchFromPlugin [
+	"Inside critical: one batch from the plugin"
+
+	| result |
+	result := statement fetch: statement limits rowsPerBatch execution: execution collect: true.
+	execution := (result at: 3) at: 9.
+	rows := (result at: 2) asArray.
+	position := 0.
+	(result at: 1) = 101 ifTrue: [ atEnd := true ].
+	sliced := (((result at: 3) at: 2) bitAnd: 1) = 1.
+	^ result
+]
+
+{ #category : 'private' }
+SQLiteCursor >> giveBackStatement [
+	"My statement goes back where it came from (once)"
+
+	| s |
+	s := statement ifNil: [ ^ self ].
+	statement := nil.
+	s cursorClosed: self.
+	(s isClosed or: [ SQLitePrimitives isAvailable not ]) ifTrue: [ ^ self ].
+	columns ifNil: [ columns := s columns ].
+	connection critical: [
+		returnTo = #release ifTrue: [ ^ s release ].
+		returnTo = #keep ifTrue: [ ^ s resetIfRunning ].
+		returnTo checkIn: s ]
+]
+
+{ #category : 'enumerating' }
+SQLiteCursor >> inject: anObject into: aBlock [
+	| value |
+	value := anObject.
+	self do: [ :row | value := aBlock value: value value: row ].
+	^ value
+]
+
+{ #category : 'testing' }
+SQLiteCursor >> isClosed [
+	^ closed
+]
+
+{ #category : 'private' }
+SQLiteCursor >> markClosed [
+	"My statement was released under me"
+
+	closed := true.
+	atEnd := true.
+	statement := nil
+]
+
+{ #category : 'accessing' }
+SQLiteCursor >> next [
+	"The next row, or nil at the end"
+
+	[ position < rows size ] whileFalse: [
+		atEnd ifTrue: [ ^ nil ].
+		self fetchBatch ].
+	position := position + 1.
+	rowCount := rowCount + 1.
+	^ rows at: position
+]
+
+{ #category : 'enumerating' }
+SQLiteCursor >> reject: aBlock [
+	"An Array of the rows for which aBlock is false"
+
+	^ self select: [ :row | (aBlock value: row) not ]
+]
+
+{ #category : 'accessing' }
+SQLiteCursor >> rowCount [
+	"The rows delivered so far"
+
+	^ rowCount
+]
+
+{ #category : 'enumerating' }
+SQLiteCursor >> select: aBlock [
+	"An Array of the rows for which aBlock is true"
+
+	| results |
+	results := OrderedCollection new.
+	self do: [ :row | (aBlock value: row) ifTrue: [ results add: row ] ].
+	^ results asArray
+]
+
+{ #category : 'initialization' }
+SQLiteCursor >> setStatement: aStatement returningTo: aCacheOrSymbol [
+	statement := aStatement.
+	connection := aStatement connection.
+	returnTo := aCacheOrSymbol.
+	rows := #(  ).
+	position := 0.
+	atEnd := false.
+	closed := false.
+	rowCount := 0.
+	execution := 0.
+	started := false
+]
+
+{ #category : 'accessing' }
+SQLiteCursor >> statement [
+	^ statement
+]
+
+{ #category : 'enumerating' }
+SQLiteCursor >> upToEnd [
+	"An Array of the rows that follow; close me"
+
+	| results |
+	results := OrderedCollection new.
+	self do: [ :row | results add: row ].
+	^ results asArray
+]

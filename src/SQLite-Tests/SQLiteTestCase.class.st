@@ -2,7 +2,8 @@
 I am the abstract test of sqlite.st.
 
 - `requirePlugin` skips a test that needs the `SQLitePlugin` when the VM has none (or the test hook `#pluginMissing` hides it); every subclass that needs the plugin calls it in `setUp`, so that no test body runs without it;
-- `setUp` and `tearDown` remove every test hook; `tearDown` releases the handles of the plugin a test opened through `handles` and deletes its temporary directory (`directory`);
+- `setUp` and `tearDown` remove every test hook; `tearDown` closes the connections a test opened through `memory`, `open:` or `track:`, releases the handles it opened through `handle:` and deletes its temporary directory (`directory`);
+- every connection made by `memory`, `open:` or `track:` has a timeout of 10 s and a busy timeout of 1 s unless the test sets its own;
 - `isSmall` (WebAssembly) makes large inputs smaller (`size:`);
 - `defaultTimeLimit` is 60 seconds at most: the test watchdog of Pharo cannot stop a test while the VM is inside a primitive, so every statement of the tests has an explicit timeout of its own, every wait is bounded, and every retry loop has a deadline.
 "
@@ -11,7 +12,8 @@ Class {
 	#superclass : 'TestCase',
 	#instVars : [
 		'handles',
-		'directory'
+		'directory',
+		'connections'
 	],
 	#category : 'SQLite-Tests-Support',
 	#package : 'SQLite-Tests',
@@ -62,6 +64,20 @@ SQLiteTestCase >> handle: anInteger [
 ]
 
 { #category : 'helpers' }
+SQLiteTestCase >> memory [
+	"A new in-memory connection, closed by tearDown"
+
+	^ self track: SQLite memory
+]
+
+{ #category : 'helpers' }
+SQLiteTestCase >> open: aName [
+	"A new connection on the file aName of my directory, closed by tearDown"
+
+	^ self track: (SQLite open: self directory / aName)
+]
+
+{ #category : 'helpers' }
 SQLiteTestCase >> primMemory [
 	"A handle of a new in-memory database, opened through the primitive"
 
@@ -86,7 +102,8 @@ SQLiteTestCase >> requirePlugin [
 SQLiteTestCase >> setUp [
 	super setUp.
 	SQLitePrimitives clearTestHooks.
-	handles := OrderedCollection new
+	handles := OrderedCollection new.
+	connections := OrderedCollection new
 ]
 
 { #category : 'helpers' }
@@ -101,6 +118,13 @@ SQLiteTestCase >> size: anInteger [
 { #category : 'running' }
 SQLiteTestCase >> tearDown [
 	SQLitePrimitives clearTestHooks.
+	connections ifNotNil: [
+		SQLitePrimitives isAvailable ifTrue: [
+			connections reverseDo: [ :each |
+				[ each close ]
+					on: Error
+					do: [ :error | error return: nil ] ] ].
+		connections := nil ].
 	handles ifNotNil: [
 		SQLitePrimitives isAvailable ifTrue: [ handles reverseDo: [ :each | SQLitePrimitives primRelease: each ] ].
 		handles := nil ].
@@ -110,6 +134,24 @@ SQLiteTestCase >> tearDown [
 			do: [ :error | error return: nil ].
 		directory := nil ].
 	super tearDown
+]
+
+{ #category : 'helpers' }
+SQLiteTestCase >> track: aConnection [
+	"Remember aConnection, closed by tearDown, with a timeout of 10 s and a busy timeout of 1 s; answer it"
+
+	aConnection
+		timeout: 10 seconds;
+		busyTimeout: 1 second.
+	connections add: aConnection.
+	^ aConnection
+]
+
+{ #category : 'helpers' }
+SQLiteTestCase >> wait: aSemaphore [
+	"Wait at most 5 seconds for aSemaphore; fail when it is not signalled"
+
+	self deny: (aSemaphore waitTimeoutMilliseconds: 5000) description: 'a process did not signal in time'
 ]
 
 { #category : 'helpers' }
