@@ -1,0 +1,16 @@
+"
+The package SQLite-Tests: the tests of sqlite.st. Those that need the `SQLitePlugin` skip themselves without it (`SQLiteTestCase>>requirePlugin`, in `setUp`); `SQLiteUnavailableTest` hides the plugin with a test hook and runs everywhere, and `SQLitePackageTest` needs no plugin.
+
+- `SQLitePrimitiveContractTest`: the layouts and argument checks of the 34 primitives, and the statuses `-7`, `-8` and `-10`;
+- `SQLiteUnavailableTest`: every entry without the plugin;
+- `SQLitePackageTest`: the packages themselves (comments, names, extensions, the selectors of Pharo's regular expressions).
+
+Every statement of the tests has an explicit timeout, every wait is bounded and every retry loop has a deadline, so that no test can run unbounded (the test watchdog of Pharo cannot stop a test inside a primitive).
+"
+Class {
+	#name : 'ManifestSQLiteTests',
+	#superclass : 'PackageManifest',
+	#category : 'SQLite-Tests-Manifest',
+	#package : 'SQLite-Tests',
+	#tag : 'Manifest'
+}
