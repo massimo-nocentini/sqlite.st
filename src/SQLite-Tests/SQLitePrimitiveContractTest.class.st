@@ -210,6 +210,25 @@ SQLitePrimitiveContractTest >> testBindChecks [
 ]
 
 { #category : 'tests' }
+SQLitePrimitiveContractTest >> testBindTextClasses [
+	"glue-3: TEXT only from a ByteString, ByteSymbol, WideString or WideSymbol, exactly; another bytes or words object (a WordArray, a Bitmap, a UUID, which is a ByteArray subclass) is a bad argument"
+
+	| db stmt info values header |
+	db := self primMemory.
+	stmt := self prepare: 'SELECT typeof(?1) || ?1' on: db.
+	info := WordArray new: 2.
+	{ WordArray with: 65 with: 66. Bitmap with: 65 with: 66. UUID new } do: [ :each |
+		self assertFailure: (SQLitePrimitives primBind: stmt values: { each } kinds: nil info: info) is: #'bad argument' ].
+	{ 'ab'. #ab. self wide: 'ab'. ('a' , (String with: (Character value: 955))) asSymbol } do: [ :each |
+		self assert: (SQLitePrimitives primBind: stmt values: { each } kinds: nil info: info) equals: 0.
+		values := Array new: 1.
+		header := self header.
+		self assert: (SQLitePrimitives primStep: stmt into: values max: 1 limits: self limits header: header wide: WideString new) equals: 100.
+		self assert: values first equals: 'text' , each asString.
+		self assert: (SQLitePrimitives primReset: stmt clear: true) equals: 0 ]
+]
+
+{ #category : 'tests' }
 SQLitePrimitiveContractTest >> testColumnsChangedStatus [
 	"-8: the statement was prepared again with other columns; the row is pending, nothing of it is written"
 
@@ -541,6 +560,45 @@ SQLitePrimitiveContractTest >> testUtf8Helpers [
 	self assertFailure: (SQLitePrimitives primUtf8Count: bytes from: 3 to: 2) is: #'bad index'.
 	self assertFailure: (SQLitePrimitives primUtf8Count: bytes from: 0 to: 10) is: #'bad index'.
 	self assertFailure: (SQLitePrimitives primUtf8Count: 'abc' from: 0 to: 1) is: #'bad argument'
+]
+
+{ #category : 'tests' }
+SQLitePrimitiveContractTest >> testWordArraysAreWordArrays [
+	"glue-2: every word array (the prepare and bind info, the step's limits and header, the backup and apply headers) is a WordArray exactly; a Float, a WideSymbol, a Bitmap or a WideString is refused before anything is written, so neither the Float nor the symbol table changes"
+
+	| db other stmt backup float value name symbol policy |
+	db := self primMemory.
+	other := self primMemory.
+	self run: 'CREATE TABLE t(x)' on: db.
+	stmt := self prepare: 'SELECT ?' on: db.
+	backup := self handle: (SQLitePrimitives primBackupInit: other schema: 'main' from: db schema: 'main').
+	policy := #[ 0 0 0 0 0 0 ].
+	float := 1.0e300 * 1.0e5 / 1.0e10.
+	value := float * 1.
+	name := 'abcdefghijkl' , (String with: (Character value: 955)).
+	symbol := name asSymbol.
+	{ float. symbol. Bitmap new: 12. WideString new: 12 } do: [ :each |
+		self assertFailure: (SQLitePrimitives primPrepare: db sql: 'SELECT 1' from: 0 flags: 0 timeout: 0 info: each) is: #'bad argument'.
+		self assertFailure: (SQLitePrimitives primBind: stmt values: { Float nan } kinds: nil info: each) is: #'bad argument'.
+		self assertFailure: (SQLitePrimitives primStep: stmt into: (Array new: 1) max: 1 limits: self limits header: each wide: WideString new) is: #'bad argument'.
+		self assertFailure: (SQLitePrimitives primStep: stmt into: (Array new: 1) max: 1 limits: each header: self header wide: WideString new) is: #'bad argument'.
+		self assertFailure: (SQLitePrimitives primBackupStep: backup pages: 1 header: each) is: #'bad argument'.
+		self
+			assertFailure: (SQLitePrimitives primChangesetApply: other changeset: #[  ] tables: nil policy: policy flags: 0 limits: (WordArray new: 8) log: Array new header: each)
+			is: #'bad argument'.
+		self
+			assertFailure: (SQLitePrimitives primChangesetApply: other changeset: #[  ] tables: nil policy: policy flags: 0 limits: each log: Array new header: (WordArray new: 6))
+			is: #'bad argument' ].
+	self assert: float equals: value.
+	self assert: name asSymbol identicalTo: symbol.
+	self assert: symbol asString equals: name.
+	"the same calls with WordArrays answer"
+	self assert: (SQLitePrimitives primBind: stmt values: { Float nan } kinds: nil info: (WordArray new: 2)) equals: -4.
+	self assert: (SQLitePrimitives primBackupStep: backup pages: 1024 header: (WordArray new: 4)) equals: 101.
+	self assert: (SQLitePrimitives primRelease: backup).
+	self
+		assert: (SQLitePrimitives primChangesetApply: other changeset: #[  ] tables: nil policy: policy flags: 0 limits: (WordArray new: 8) log: Array new header: (WordArray new: 6))
+		equals: 0
 ]
 
 { #category : 'wrong arity' }
