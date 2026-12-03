@@ -1057,7 +1057,7 @@ SQLiteConnection >> apply: aChangeset policy: aPolicy [
 			            header: header.
 		  answer sqliteFailed ifTrue: [ ^ answer signal ].
 		  aPolicy noteLog: log header: header.
-		  (answer > 0 and: [ (answer bitAnd: 255) = 5 and: [ (header at: 5) = 1 ] ]) and: [
+		  (answer > 0 and: [ (answer bitAnd: 255) = 5 and: [ (header at: 5) = 1 or: [ answer ~= 517 and: [ self holdsTransactionLock not ] ] ] ]) and: [
 			  self waitBusySince: (start ifNil: [ start := Time millisecondClockValue ]) ] ] whileTrue.
 		  answer = 0 ifTrue: [ ^ header at: 1 ].
 		  error := answer = -1
@@ -1067,7 +1067,8 @@ SQLiteConnection >> apply: aChangeset policy: aPolicy [
 					           elapsed: (Duration milliSeconds: (header at: 3) // 1000);
 					           yourself ]
 			           ifFalse: [ self errorOfAnswer: answer ].
-		  ((error isKindOf: SQLiteBusy) and: [ (header at: 5) = 0 ]) ifTrue: [ error mustRollback: true ].
+		  ((error isKindOf: SQLiteBusy) and: [ (header at: 5) = 0 and: [ answer = 517 or: [ self holdsTransactionLock ] ] ]) ifTrue: [
+			  error mustRollback: true ].
 		  error transactionRolledBack: ((header at: 5) = 0 and: [ (header at: 6) = 1 ]).
 		  self signal: error ]
 ]
@@ -1316,6 +1317,16 @@ SQLiteConnection >> with: aConnection critical: aBlock [
 			  self checkTransaction.
 			  aConnection checkTransaction.
 			  aBlock value ] ]
+]
+
+{ #category : 'private' }
+SQLiteConnection >> holdsTransactionLock [
+	"Inside critical, after a busy answer inside a transaction: whether my transaction holds a lock (sqlite3_txn_state READ or WRITE: it has read or written).  SQLite gives back a lock that a busy statement failed to complete (unlockBtreeIfUnused), so NONE here is the state before the call: the transaction holds nothing another connection waits for, and a retry can succeed.  A statement that locked one schema and then was busy on another (an attached database) holds a lock: no retry.  When the state cannot be read, true"
+
+	| answer |
+	answer := SQLitePrimitives primConnectionInfo: handle.
+	answer sqliteFailed ifTrue: [ ^ true ].
+	^ (answer at: 5) ~= 0
 ]
 
 { #category : 'private' }

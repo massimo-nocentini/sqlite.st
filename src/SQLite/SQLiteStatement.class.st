@@ -467,11 +467,12 @@ SQLiteStatement >> markClosed: aSymbol [
 
 { #category : 'private' }
 SQLiteStatement >> mustRollback: answer header: header [
-	"Whether a busy answer can never succeed by a retry: 517 (a stale WAL snapshot), busy after rows of this execution, or a write inside a transaction that has read"
+	"Inside critical: whether a busy answer can never succeed by a retry: 517 (a stale WAL snapshot), busy after rows of this execution, or a statement inside a transaction that holds a lock (it has read or written: two deferred transactions that read and then write deadlock).  The first statement of a deferred transaction, which holds nothing yet (transaction state NONE: its first read waits for a writer's commit), is retried like a statement in autocommit (smalltalk-4)"
 
 	answer = 517 ifTrue: [ ^ true ].
 	((header at: 2) bitAnd: 256) = 0 ifFalse: [ ^ true ].
-	^ (header at: 5) = 0 and: [ isControl not ]
+	((header at: 5) = 0 and: [ isControl not ]) ifFalse: [ ^ false ].
+	^ connection holdsTransactionLock
 ]
 
 { #category : 'private' }

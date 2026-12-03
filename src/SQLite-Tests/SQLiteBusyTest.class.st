@@ -1,5 +1,5 @@
 "
-I test busy databases with two connections on one file in one image: a holder process commits after a Delay and the waiting insert succeeds through the retry; `busyTimeout: 0` signals `SQLiteBusy` at once; two deferred transactions that both read and then write deadlock, and one of them signals `SQLiteBusy` with `mustRollback` at once while the other commits; a write on a stale WAL snapshot (517) is never retried; an `INSERT ... RETURNING` whose commit is busy delivers each row once.
+I test busy databases with two connections on one file in one image: a holder process commits after a Delay and the waiting insert succeeds through the retry; `busyTimeout: 0` signals `SQLiteBusy` at once; two deferred transactions that both read and then write deadlock, and one of them signals `SQLiteBusy` with `mustRollback` at once while the other commits; the first read of a transaction, which holds no lock yet, is retried while a writer commits; a write on a stale WAL snapshot (517) is never retried; an `INSERT ... RETURNING` whose commit is busy delivers each row once.
 
 Every wait is bounded (`wait:`), and the processes I fork end in `ensure:` blocks.
 "
@@ -152,6 +152,37 @@ SQLiteBusyTest >> testStaleSnapshot [
 				self assert: error mustRollback ].
 		self assert: Time millisecondClockValue - start < 1000 ].
 	self assert: (second valueOf: 'SELECT count(*) FROM t') equals: 1
+]
+
+{ #category : 'tests' }
+SQLiteBusyTest >> testFirstReadInTransactionIsRetried [
+	"smalltalk-4: the first read of transaction: holds no lock yet (transaction state NONE); when a writer's COMMIT holds PENDING (it waits for a reader's cursor), that read is retried like a read in autocommit and succeeds once the writer commits, instead of SQLiteBusy with mustRollback at once"
+
+	| writer cursor done start count state |
+	writer := self open: 'busy.db'.
+	writer busyTimeout: 3000.
+	second busyTimeout: 3000.
+	first execute: 'INSERT INTO t VALUES (1), (2), (3)'.
+	"second reads the schema now: the busy answer then comes from the step, not from a prepare (always retried)"
+	self assert: (second valueOf: 'SELECT count(*) FROM t') equals: 3.
+	first limits: (first limits rowsPerBatch: 1; yourself).
+	cursor := first query: 'SELECT x FROM t'.
+	cursor next.
+	done := Semaphore new.
+	[ [ writer immediateTransaction: [ writer execute: 'INSERT INTO t VALUES (4)' ] ] ensure: [ done signal ] ] fork.
+	(Delay forMilliseconds: 100) wait.
+	[
+	(Delay forMilliseconds: 300) wait.
+	cursor close ] fork.
+	start := Time millisecondClockValue.
+	count := second transaction: [
+		         state := second info at: #transactionState.
+		         second valueOf: 'SELECT count(*) FROM t' ].
+	self assert: state equals: 0.
+	self assert: count equals: 4.
+	self assert: Time millisecondClockValue - start >= 150.
+	self wait: done.
+	self assert: (second valueOf: 'SELECT count(*) FROM t') equals: 4
 ]
 
 { #category : 'tests' }
