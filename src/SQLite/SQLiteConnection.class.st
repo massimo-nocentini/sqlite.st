@@ -23,7 +23,7 @@ Every value is bound by its class: nil, Booleans (1 and 0), Integers (64 bits), 
 
 ## Hardening
 
-The plugin opens every connection with SQLite's defensive mode on, untrusted schemas off, ATTACH and `VACUUM INTO` off (`allowAttach:` opts in), a C authorizer that denies the pragmas `hard_heap_limit`, `soft_heap_limit`, `mmap_size` and `writable_schema`, and limits clamped to its caps.
+The plugin opens every connection with SQLite's defensive mode on, untrusted schemas off, ATTACH and `VACUUM INTO` off (`allowAttach:` opts in, and is the only switch: the `#attached` limit stays under what it granted, and `limits:` never changes it), a C authorizer that denies the pragmas `hard_heap_limit`, `soft_heap_limit`, `mmap_size` and `writable_schema`, and limits clamped to its caps.
 
 ## Processes
 
@@ -92,26 +92,23 @@ SQLiteConnection >> addChild: anObject [
 
 { #category : 'switches' }
 SQLiteConnection >> allowAttach: anInteger [
-	"Allow ATTACH and VACUUM INTO of up to anInteger databases (at most 10), and the creation and writing of attached files; 0 restores the hardening"
+	"Allow ATTACH and VACUUM INTO of up to anInteger databases (at most 10), and the creation and writing of attached files; 0 restores the hardening.  The only switch of ATTACH: the plugin keeps the #attached limit at most anInteger, and limits: never changes it"
 
-	| on |
 	(anInteger isInteger and: [ anInteger between: 0 and: 10 ]) ifFalse: [
 		^ SQLiteArgumentError signal: 'allowAttach: takes 0 to 10' value: anInteger ].
-	on := anInteger > 0
-		      ifTrue: [ 1 ]
-		      ifFalse: [ 0 ].
 	self critical: [
-		self limitIndex: 7 put: anInteger.
-		self config: #attachCreate value: on.
-		self config: #attachWrite value: on ]
+		self checkUsable.
+		self config: #allowAttach value: anInteger.
+		settings removeKey: #attached ifAbsent: [ nil ] ]
 ]
 
 { #category : 'private' }
 SQLiteConnection >> applySettings [
-	"Apply my limits' SQL limits (the one record of the limits in effect: limits: and limitAt:put: both write it), then the switches set since open (inside critical:)"
+	"Apply my limits' SQL limits (the one record of the limits in effect: limits: and limitAt:put: both write it; never #attached), then the switches set since open (allowAttach: among them), then the #attached limit set under allowAttach:'s grant (inside critical:)"
 
 	limits sqlLimits doWithIndex: [ :value :i | value ifNotNil: [ self primSetLimit: i - 1 value: (value min: SmallInteger maxVal) ] ].
-	settings keysAndValuesDo: [ :key :setting | self primDbConfig: setting second value: setting third ]
+	settings keysAndValuesDo: [ :key :setting | setting first = #config ifTrue: [ self primDbConfig: setting second value: setting third ] ].
+	settings at: #attached ifPresent: [ :setting | self primSetLimit: setting second value: setting third ]
 ]
 
 { #category : 'values' }
@@ -466,9 +463,10 @@ SQLiteConnection >> limitAt: aSymbol [
 
 { #category : 'limits' }
 SQLiteConnection >> limitAt: aSymbol put: anInteger [
-	"Set the SQL limit aSymbol (the plugin clamps it to its cap); answer the previous value"
+	"Set the SQL limit aSymbol (the plugin clamps it to its cap); answer the previous value.  #attached only moves under what allowAttach: granted (above it: SQLiteArgumentError): allowAttach: is the only switch of ATTACH"
 
 	(anInteger isInteger and: [ anInteger >= 0 ]) ifFalse: [ ^ SQLiteArgumentError signal: 'a limit is an Integer of at least 0' value: anInteger ].
+	aSymbol = #attached ifTrue: [ ^ self critical: [ self setAttachedLimit: anInteger ] ].
 	^ self critical: [ self limitIndex: (self limitIndexOf: aSymbol) put: anInteger ]
 ]
 
@@ -510,8 +508,10 @@ SQLiteConnection >> limits: anSQLiteLimits [
 			self checkUsable.
 			atOpen := SQLitePrimitives pluginInfo ifNotNil: [ :info | info at: 18 ].
 			new sqlLimits doWithIndex: [ :value :i |
-				(value ifNil: [ atOpen ifNotNil: [ atOpen at: i ] ]) ifNotNil: [ :effective |
-					self primSetLimit: i - 1 value: (effective min: SmallInteger maxVal) ] ] ].
+				"#attached is allowAttach:'s: limits: neither turns ATTACH on nor off"
+				(SQLitePrimitives limitNames at: i) = #attached ifFalse: [
+					(value ifNil: [ atOpen ifNotNil: [ atOpen at: i ] ]) ifNotNil: [ :effective |
+						self primSetLimit: i - 1 value: (effective min: SmallInteger maxVal) ] ] ] ].
 		limits := new ]
 ]
 
@@ -853,6 +853,23 @@ SQLiteConnection >> setPath: aPath options: anArray limits: aLimits [
 	options := anArray asArray.
 	path := aPath.
 	limits := aLimits copy
+]
+
+{ #category : 'private' }
+SQLiteConnection >> setAttachedLimit: anInteger [
+	"Inside critical: set the #attached limit under the grant of allowAttach: (the plugin's switch #allowAttach), and remember it for reopen; answer the previous value"
+
+	| grant previous |
+	self checkUsable.
+	grant := self primDbConfig: (SQLitePrimitives dbConfigNames indexOf: #allowAttach) - 1 value: -1.
+	anInteger > grant ifTrue: [
+		^ SQLiteArgumentError signal: 'the attached limit is at most what allowAttach: granted (' , grant printString , ')' value: anInteger ].
+	previous := self primSetLimit: (self limitIndexOf: #attached) value: anInteger.
+	settings at: #attached put: {
+			#limit.
+			self limitIndexOf: #attached.
+			anInteger }.
+	^ previous
 ]
 
 { #category : 'private' }

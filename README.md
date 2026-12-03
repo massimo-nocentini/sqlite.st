@@ -55,7 +55,7 @@ db close
 - images, backups, blobs and sessions: see below;
 - lifecycle: `close`, `isOpen`, `reopen`.
 
-The plugin hardens every connection: SQLite's defensive mode, untrusted schemas off, ATTACH and `VACUUM INTO` off until `allowAttach:`, the pragmas `hard_heap_limit`, `soft_heap_limit`, `mmap_size` and `writable_schema` refused (`SQLiteAuth`), and a `file:` URI may not choose an unlocked VFS.
+The plugin hardens every connection: SQLite's defensive mode, untrusted schemas off, ATTACH and `VACUUM INTO` off until `allowAttach:` (the only switch: the `#attached` limit stays under what it granted, `SQLiteLimits` holds no `#attached`, and `limits:` neither turns ATTACH on nor off), the pragmas `hard_heap_limit`, `soft_heap_limit`, `mmap_size` and `writable_schema` refused (`SQLiteAuth`), and a `file:` URI may not choose an unlocked VFS.
 
 SQLite ends a `--` comment at a line feed only: SQL written in a method whose source ends its lines with CR is best commented with `/* ... */`.
 

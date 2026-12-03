@@ -7,7 +7,7 @@ I am the limits of a connection, a value object that every connection copies (`S
 - `timeout` (milliseconds, or nil: none, the default): the time one execution of a statement may spend in SQLite, summed over its calls; past it the statement is cut and `SQLiteTimeout` is signalled. There is no default timeout: on the web VM a step blocks the worker, and a Stop pressed during a step that does not end within about 3 s replaces the worker and loses the unsaved changes, so set one there (for example `connection timeout: 2 seconds`) for long or untrusted queries; natively a runaway statement (an endless recursive CTE) blocks the image until it ends or the process is killed;
 - `textMode` (`#string` by default: TEXT as a ByteString or WideString with U+FFFD for each invalid UTF-8 byte; `#strict`: invalid UTF-8 signals `SQLiteTextError`; `#utf8`: TEXT as the ByteArray of its UTF-8 bytes);
 - `busyTimeout` (milliseconds, 5000 by default): how long a busy statement is retried, and how long a process waits for a connection that another process is using;
-- the SQL limits of SQLite (`limitAt:` / `limitAt:put:` with the names of `SQLitePrimitives limitNames`: `#length #sqlLength #column #exprDepth #compoundSelect #vdbeOp #functionArg #attached #likePatternLength #variableNumber #triggerDepth #schema #triggerSteps #parserDepth`; nil keeps the plugin's value at open, which is its cap for the platform). The plugin clamps every value to its caps.
+- the SQL limits of SQLite (`limitAt:` / `limitAt:put:` with the names of `SQLitePrimitives limitNames`: `#length #sqlLength #column #exprDepth #compoundSelect #vdbeOp #functionArg #attached #likePatternLength #variableNumber #triggerDepth #schema #triggerSteps #parserDepth`; nil keeps the plugin's value at open, which is its cap for the platform). The plugin clamps every value to its caps. `#attached` is always nil here: ATTACH and `VACUUM INTO` are turned on only by a connection's `allowAttach:`, so neither `limits:` nor `SQLite defaultLimits:` can turn them on or off.
 
 The setters of times take milliseconds or a Duration. `SQLiteLimits strict` has sqlite.org's small limits for untrusted SQL or files (`SQLite openUntrusted:`) and a timeout of 1 s.
 "
@@ -57,7 +57,6 @@ SQLiteLimits class >> strict [
 		  limitAt: #compoundSelect put: 3;
 		  limitAt: #vdbeOp put: 25000;
 		  limitAt: #functionArg put: 8;
-		  limitAt: #attached put: 0;
 		  limitAt: #likePatternLength put: 50;
 		  limitAt: #variableNumber put: 10;
 		  limitAt: #triggerDepth put: 10;
@@ -137,6 +136,8 @@ SQLiteLimits >> limitAt: aSymbol [
 SQLiteLimits >> limitAt: aSymbol put: anIntegerOrNil [
 	(anIntegerOrNil isNil or: [ anIntegerOrNil isInteger and: [ anIntegerOrNil >= 0 ] ]) ifFalse: [
 		^ SQLiteArgumentError signal: 'a limit is an Integer of at least 0, or nil' value: anIntegerOrNil ].
+	(aSymbol = #attached and: [ anIntegerOrNil notNil ]) ifTrue: [
+		^ SQLiteArgumentError signal: 'ATTACH is the connection''s allowAttach:, not a limit' value: anIntegerOrNil ].
 	^ sqlLimits at: (self limitIndexOf: aSymbol) put: anIntegerOrNil
 ]
 

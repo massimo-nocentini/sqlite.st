@@ -347,8 +347,22 @@ SQLitePrimitiveContractTest >> testLimitsAndSwitches [
 	self assert: (SQLitePrimitives primSetLimit: db index: 13 value: 100) equals: 2500.
 	self assert: (SQLitePrimitives primSetLimit: db index: 13 value: -1) equals: 100.
 	self assert: (SQLitePrimitives primSetLimit: db index: 7 value: -1) equals: 0.
-	"switches 0 to 8 take 0 or 1; FP_DIGITS 4 to 23"
-	self assertFailure: (SQLitePrimitives primDbConfig: db option: 9 value: 1) is: #'bad argument'.
+	"switches 0 to 8 take 0 or 1; FP_DIGITS 4 to 23; 9 ALLOW_ATTACH 0 to 10"
+	self assertFailure: (SQLitePrimitives primDbConfig: db option: 10 value: 1) is: #'bad argument'.
+	self assertFailure: (SQLitePrimitives primDbConfig: db option: 9 value: 11) is: #'bad argument'.
+	"docs-api-6: the attached limit (7) stays under the ATTACH grant (9), which sets it and both ATTACH switches"
+	self assert: (SQLitePrimitives primSetLimit: db index: 7 value: 5) equals: 0.
+	self assert: (SQLitePrimitives primSetLimit: db index: 7 value: -1) equals: 0.
+	self assert: (SQLitePrimitives primDbConfig: db option: 9 value: 2) equals: 2.
+	self assert: (SQLitePrimitives primSetLimit: db index: 7 value: -1) equals: 2.
+	self assert: (SQLitePrimitives primDbConfig: db option: 5 value: -1) equals: 1.
+	self assert: (SQLitePrimitives primDbConfig: db option: 6 value: -1) equals: 1.
+	self assert: (SQLitePrimitives primSetLimit: db index: 7 value: 5) equals: 2.
+	self assert: (SQLitePrimitives primSetLimit: db index: 7 value: -1) equals: 2.
+	self assert: (SQLitePrimitives primSetLimit: db index: 7 value: 1) equals: 2.
+	self assert: (SQLitePrimitives primDbConfig: db option: 9 value: 0) equals: 0.
+	self assert: (SQLitePrimitives primSetLimit: db index: 7 value: -1) equals: 0.
+	self assert: (SQLitePrimitives primDbConfig: db option: 6 value: -1) equals: 0.
 	self assertFailure: (SQLitePrimitives primDbConfig: db option: 0 value: 2) is: #'bad argument'.
 	self assertFailure: (SQLitePrimitives primDbConfig: db option: 7 value: 3) is: #'bad argument'.
 	self assertFailure: (SQLitePrimitives primDbConfig: db option: 7 value: 24) is: #'bad argument'.

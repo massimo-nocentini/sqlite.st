@@ -48,9 +48,9 @@ SQLitePrimitives class >> clearTestHooks [
 
 { #category : 'plugin' }
 SQLitePrimitives class >> dbConfigNames [
-	"The names of the plugin's switches of primDbConfig:option:value:, in the order of their indices 0 to 8"
+	"The names of the plugin's switches of primDbConfig:option:value:, in the order of their indices 0 to 9; #allowAttach (0 to 10) is the plugin's own: the only switch of ATTACH, which also sets the attached limit and both ATTACH switches"
 
-	^ #( #foreignKeys #triggers #views #defensive #trustedSchema #attachCreate #attachWrite #floatDigits #comments )
+	^ #( #foreignKeys #triggers #views #defensive #trustedSchema #attachCreate #attachWrite #floatDigits #comments #allowAttach )
 ]
 
 { #category : 'plugin' }

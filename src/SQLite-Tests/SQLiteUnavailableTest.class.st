@@ -130,7 +130,10 @@ SQLiteUnavailableTest >> testLimitsWork [
 	self assert: limits timeout equals: 2000.
 	strict := SQLiteLimits strict.
 	self assert: (strict limitAt: #length) equals: 100000.
-	self assert: (strict limitAt: #attached) equals: 0.
+	self assert: (strict limitAt: #attached) isNil.
+	"ATTACH is a connection's allowAttach:, never a limit (docs-api-6)"
+	self should: [ limits limitAt: #attached put: 2 ] raise: SQLiteArgumentError.
+	limits limitAt: #attached put: nil.
 	self assert: (strict limitAt: #parserDepth) equals: 100.
 	self assert: strict timeout equals: 1000.
 	self assert: SQLite defaultLimits equals: SQLiteLimits default
