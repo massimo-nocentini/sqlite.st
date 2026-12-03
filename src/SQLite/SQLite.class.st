@@ -4,8 +4,8 @@ I am the facade of sqlite.st, on my class side: SQLite 3.54.1, run in C by the `
 - availability: `isAvailable`, `pluginInfo` (a Dictionary of the plugin's information, or nil), `version`, `host` (`#native`, `#node` or `#web`), `persistence` (`#durable`, `#noFsync` on the node VM, `#onImageSave` on the web VM);
 - the plugin: `statistics` (a Dictionary of its counters), `heapLimit` and `heapLimit:` (SQLite's process-wide hard heap limit, at most 1 GiB natively and 64 MiB on WebAssembly), `releaseAll` (closes every connection of the plugin);
 - `defaultLimits` and `defaultLimits:`: the `SQLiteLimits` a new connection copies;
-- connections (`SQLiteConnection`): `memory` (a new in-memory database), `open:` (a file, created when missing: a String path, relative to the image's working directory, or a FileReference; `':memory:'`, `''` and `file:` URIs as they are), `open:options:` (`#readOnly`, `#uri`, `#noFollow`, `#dotfileLocks`), `open:do:` (closed at the end), `openUntrusted:` and `openUntrusted:do:` (read-only, `SQLiteLimits strict`, `PRAGMA cell_size_check` and a `quick_check` before use, for files from elsewhere);
-- database images: `deserialize:` (a new in-memory connection holding a copy of a database image, in SQLite's heap: at most about 30 MiB on WebAssembly), `fromBytes:` and `fromBytes:readOnly:` (the bytes written to a temporary file, in `/tmp` on WebAssembly, and opened; the file is deleted when the connection is closed: the import that scales on WebAssembly).
+- connections (`SQLiteConnection`): `memory` (a new in-memory database), `open:` (a file, created when missing: a String path, a relative one resolved against the working directory at the first open, or a FileReference or FileLocator of the disk; `':memory:'`, `''` and `file:` URIs as they are), `open:options:` (`#readOnly`, `#uri`, `#noFollow`, `#dotfileLocks`), `open:do:` (closed at the end), `openUntrusted:`, `openUntrusted:do:` and `openUntrusted:limits:checkTimeout:` (read-only, `SQLiteLimits strict` or the limits given, `PRAGMA cell_size_check` and a `quick_check` before use, for files from elsewhere: a check that times out, 10 s by default, is busy or runs out of memory signals that error, not `SQLiteCorrupt`);
+- database images: `deserialize:` (a new in-memory connection holding a copy of a database image, in SQLite's heap: at most about 30 MiB on WebAssembly), `fromBytes:` and `fromBytes:readOnly:` (the bytes written to a temporary file, in `/tmp` on WebAssembly, and opened; the file is deleted when the connection is closed, which then cannot be reopened: the import that scales on WebAssembly).
 
 Quitting the image closes every open connection (I am registered with the SessionManager); saving it without quitting closes nothing.
 
@@ -61,14 +61,24 @@ SQLite class >> open: aPath options: anArray [
 
 { #category : 'connections' }
 SQLite class >> openUntrusted: aPath [
-	"A new read-only connection on a file from elsewhere: SQLiteLimits strict, PRAGMA cell_size_check=ON, and PRAGMA quick_check, whose any answer but ok closes it and signals SQLiteCorrupt"
+	"A new read-only connection on a file from elsewhere: SQLiteLimits strict, PRAGMA cell_size_check=ON, and PRAGMA quick_check with a timeout of 10 s (see openUntrusted:limits:checkTimeout:)"
+
+	^ self openUntrusted: aPath limits: SQLiteLimits strict checkTimeout: 10 seconds
+]
+
+{ #category : 'connections' }
+SQLite class >> openUntrusted: aPath limits: aLimits checkTimeout: aDurationOrNil [
+	"A new read-only connection on a file from elsewhere, with the limits aLimits, PRAGMA cell_size_check=ON, and PRAGMA quick_check, whose time is in proportion to the file (about 1 s for 700 MB natively) and bounded by aDurationOrNil (nil: none) rather than by the timeout of aLimits.  An answer of the check but ok, or a corrupt file (SQLITE_CORRUPT or SQLITE_NOTADB), closes the connection and signals SQLiteCorrupt; any other error of the check (SQLiteTimeout, SQLiteBusy, SQLiteNoMemory...) closes it and is signalled as it is"
 
 	| connection answer |
-	connection := SQLiteConnection open: aPath options: #( #readOnly ) limits: SQLiteLimits strict.
+	connection := SQLiteConnection open: aPath options: #( #readOnly ) limits: aLimits.
 	[
 	connection execute: 'PRAGMA cell_size_check=ON'.
-	answer := [ connection valueOf: 'PRAGMA quick_check' ]
-		          on: SQLiteError
+	answer := [
+	          connection prepare: 'PRAGMA quick_check' do: [ :statement |
+		          statement timeout: aDurationOrNil.
+		          statement cursor next ifNotNil: [ :row | row first ] ] ]
+		          on: SQLiteCorrupt
 		          do: [ :error | error return: error messageText ].
 	answer = 'ok' ifFalse: [ (SQLiteCorrupt new setCode: 11 extendedCode: 11) signal: 'quick_check of an untrusted file: ' , answer asString ] ]
 		ifCurtailed: [ connection close ].

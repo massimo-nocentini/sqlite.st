@@ -153,3 +153,16 @@ SQLiteBusyTest >> testStaleSnapshot [
 		self assert: Time millisecondClockValue - start < 1000 ].
 	self assert: (second valueOf: 'SELECT count(*) FROM t') equals: 1
 ]
+
+{ #category : 'tests' }
+SQLiteBusyTest >> testLockedIsNotRetried [
+	"SQLITE_LOCKED from the caller's own cursor cannot clear while it waits: signalled at once, not after busyTimeout"
+
+	| start |
+	first busyTimeout: 3000.
+	first execute: 'INSERT INTO t VALUES (1), (2); CREATE TABLE u(y)'.
+	first limits: (first limits rowsPerBatch: 1; yourself).
+	start := Time millisecondClockValue.
+	self should: [ first query: 'SELECT x FROM t' do: [ :row | first execute: 'DROP TABLE u' ] ] raise: SQLiteLocked.
+	self assert: Time millisecondClockValue - start < 1500
+]

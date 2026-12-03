@@ -92,7 +92,7 @@ SQLiteCursorTest >> testDuplicateNamesAndAccess [
 SQLiteCursorTest >> testEarlyCloseLetsAnotherConnectionCommit [
 	"detect:ifNone: stops early and closes its cursor: the read lock goes away"
 
-	| reader writer found |
+	| reader writer found cursor |
 	reader := self open: 'lock.db'.
 	reader execute: 'CREATE TABLE t(x); INSERT INTO t VALUES (1), (2), (3)'.
 	writer := self open: 'lock.db'.
@@ -100,10 +100,11 @@ SQLiteCursorTest >> testEarlyCloseLetsAnotherConnectionCommit [
 	found := (reader query: 'SELECT x FROM t') detect: [ :row | row first = 2 ] ifNone: [ nil ].
 	self assert: found first equals: 2.
 	self assert: (writer execute: 'INSERT INTO t VALUES (4)') equals: 1.
-	"a cursor left open keeps the lock"
+	"a cursor left open keeps the lock (held in a temporary: a collected cursor releases it)"
 	reader limits: (reader limits rowsPerBatch: 1; yourself).
-	(reader query: 'SELECT x FROM t') next.
-	self should: [ writer execute: 'INSERT INTO t VALUES (5)' ] raise: SQLiteBusy
+	cursor := reader query: 'SELECT x FROM t'.
+	cursor next.
+	[ self should: [ writer execute: 'INSERT INTO t VALUES (5)' ] raise: SQLiteBusy ] ensure: [ cursor close ]
 ]
 
 { #category : 'tests' }

@@ -174,3 +174,68 @@ SQLiteStatementTest >> testStatementCache [
 	self assert: db statementCache size equals: 0.
 	self assert: (db info at: #statements) equals: 0
 ]
+
+{ #category : 'tests' }
+SQLiteStatementTest >> testCachedStatementForgetsItsOwnLimits [
+	| cursor |
+	db execute: 'CREATE TABLE s(s TEXT); INSERT INTO s VALUES (''abc'')'.
+	cursor := db query: 'SELECT s FROM s'.
+	cursor statement textMode: #utf8; timeout: 1.
+	cursor close.
+	self assert: (db valueOf: 'SELECT s FROM s') equals: 'abc'.
+	cursor := db query: 'SELECT s FROM s'.
+	self assert: cursor statement limits timeout equals: db timeout.
+	cursor close
+]
+
+{ #category : 'tests' }
+SQLiteStatementTest >> testExecuteManyOnAReleasedStatement [
+	| statement |
+	statement := db prepare: 'INSERT INTO t(name) VALUES (?)'.
+	statement release.
+	self should: [ statement executeMany: #( #( 'a' ) #( 'b' ) ) ] raise: SQLiteClosed.
+	self assert: (db valueOf: 'SELECT count(*) FROM t') equals: 0
+]
+
+{ #category : 'tests' }
+SQLiteStatementTest >> testFirstWordsSkipLeadingComments [
+	self
+		assert: (SQLiteStatement firstWordsOf: '-- a note' , (String with: Character lf) , ' /* another */ insert into t VALUES (1) RETURNING id')
+		equals: #( 'INSERT' 'INTO' ).
+	self assert: (SQLiteStatement firstWordsOf: '/* unterminated') equals: #(  ).
+	self assert: (SQLiteStatement firstWordsOf: '-- only a comment') equals: #(  ).
+	self assert: (SQLiteStatement isTransactionControl: '/* c */ BEGIN IMMEDIATE').
+	self assert: (db prepare: '-- c' , (String with: Character lf) , 'INSERT INTO t(name) VALUES (1) RETURNING id' do: [ :statement | statement isReturningWrite ])
+]
+
+{ #category : 'tests' }
+SQLiteStatementTest >> testScriptStatementsHaveTheirOwnText [
+	"each statement of a script is classified by its own text, not by the script's first words"
+
+	| file |
+	file := self open: 'script.db'.
+	file execute: 'CREATE TABLE u(x); INSERT INTO u VALUES (1)'.
+	file execute: 'DELETE FROM u; PRAGMA journal_mode=WAL'.
+	self assert: (file valueOf: 'PRAGMA journal_mode') equals: 'wal'.
+	file execute: 'UPDATE u SET x = 2; PRAGMA journal_mode=DELETE'.
+	self assert: (file valueOf: 'PRAGMA journal_mode') equals: 'delete'
+]
+
+{ #category : 'tests' }
+SQLiteStatementTest >> testStatusMinus9IsReserved [
+	"there is no user interrupt: the plugin's status -9 is reserved, an error of the plugin if it ever came"
+
+	self assert: (SQLiteError forStatus: -9) class equals: SQLiteInternalError
+]
+
+{ #category : 'tests' }
+SQLiteStatementTest >> testTimeoutAndTimeSliceGetters [
+	db timeout: 200.
+	self assert: db timeout equals: 200.
+	db timeout: nil.
+	self assert: db timeout equals: nil.
+	db timeSlice: 7.
+	self assert: db timeSlice equals: 7.
+	db timeSlice: nil.
+	self assert: db timeSlice equals: nil
+]

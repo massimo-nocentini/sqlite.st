@@ -11,7 +11,7 @@ The five kinds of conflicts, each with its action (`#abort` by default for all, 
 
 `#omit` skips the change, `#replace` writes it over the row in the way, `#abort` rolls back the whole apply (nothing is applied: a `SQLiteError` with the code 4). `#replace` is accepted only for data and conflict, as SQLite requires (`SQLiteArgumentError` at once otherwise).
 
-Also: `tables:` (an Array of the table names to apply, nil for all), `ignoreNoop:` (an update that changes nothing is not applied), `noSavepoint:` (no savepoint around the apply: an abort leaves the changes made before it), `fkNoAction:` (foreign key actions become NO ACTION).
+Also: `tables:` (an Array of the table names to apply, nil for all; an empty one applies none), `ignoreNoop:` (an update that changes nothing is not applied), `noSavepoint:` (no savepoint around the apply: an abort leaves the changes made before it), `fkNoAction:` (foreign key actions become NO ACTION).
 
 After an apply: `log` (an Array of `SQLiteConflict`, at most `logSize`, 100 by default), `conflictCount` (all the conflicts seen) and `isLogComplete`. I work without the plugin too.
 "

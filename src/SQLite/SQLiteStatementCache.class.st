@@ -1,7 +1,7 @@
 "
 I am the statement cache of a connection: the prepared statements of its one-shot forms (`execute:with:`, `query:with:`, `valueOf:with:`, `rowsOf:with:`, `insert:with:`, and the transaction control of `transaction:`), at most `capacity` (32 by default; 0 disables me), kept by their SQL String and evicted least recently used first.
 
-A statement is checked out while it runs or while a cursor reads it, so that two users never share one: a second user of the same SQL meanwhile gets a fresh statement, and the spare one is released when both are checked in. Checking a statement in resets it when it is still running. Evicted statements are released; `close` and `reopen` of the connection empty me. Preparing a statement once instead of at every call saves most of the work of a short statement.
+A statement is checked out while it runs or while a cursor reads it, so that two users never share one: a second user of the same SQL meanwhile gets a fresh statement, and the spare one is released when both are checked in. Checking a statement in resets it when it is still running and drops the limits given to it (`timeout:`, `textMode:`), so that its later users get the connection's; a statement of a previous session of the image is never handed out. Evicted statements are released; `close` and `reopen` of the connection empty me. Preparing a statement once instead of at every call saves most of the work of a short statement.
 
 I am used inside the critical section of my connection only.
 "
@@ -44,6 +44,7 @@ SQLiteStatementCache >> checkIn: aStatement [
 	aStatement isClosed ifTrue: [ ^ self ].
 	(capacity = 0 or: [ idle includesKey: aStatement sql ]) ifTrue: [ ^ aStatement release ].
 	aStatement resetIfRunning.
+	aStatement forgetOwnLimits.
 	idle at: aStatement sql put: aStatement.
 	order addLast: aStatement sql.
 	self trim
@@ -57,7 +58,9 @@ SQLiteStatementCache >> checkOut: sql [
 	statement := idle removeKey: sql ifAbsent: [ nil ].
 	statement ifNil: [ ^ connection newStatement: sql ].
 	order remove: sql ifAbsent: [ nil ].
-	statement isClosed ifTrue: [ ^ connection newStatement: sql ].
+	(statement isClosed or: [ statement isOfThisSession not ]) ifTrue: [
+		statement markClosed: #restart.
+		^ connection newStatement: sql ].
 	^ statement
 ]
 

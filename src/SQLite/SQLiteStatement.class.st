@@ -32,7 +32,8 @@ Class {
 		'cursor',
 		'isRegistered',
 		'closeReason',
-		'returningWrite'
+		'returningWrite',
+		'ownText'
 	],
 	#category : 'SQLite-Core',
 	#package : 'SQLite',
@@ -41,23 +42,54 @@ Class {
 
 { #category : 'instance creation' }
 SQLiteStatement class >> connection: aConnection handle: anInteger sql: aString info: infoWords register: aBoolean [
+	^ self
+		  connection: aConnection
+		  handle: anInteger
+		  sql: aString
+		  text: aString
+		  info: infoWords
+		  register: aBoolean
+]
+
+{ #category : 'instance creation' }
+SQLiteStatement class >> connection: aConnection handle: anInteger sql: aString text: ownText info: infoWords register: aBoolean [
+	"aString: the SQL that errors report (a whole script for the statements of execute:); ownText: the statement's own text (a String, or a ByteArray of UTF-8), which tells a transaction control or a write that answers rows"
+
 	^ self new
 		  setConnection: aConnection
 		  handle: anInteger
 		  sql: aString
+		  text: ownText
 		  info: infoWords
 		  register: aBoolean
 ]
 
 { #category : 'private' }
 SQLiteStatement class >> firstWordsOf: sql [
-	"The first two words of sql, in upper case (comments are not skipped)"
+	"The first two words of sql (a String, or a ByteArray of UTF-8), in upper case, after the white space and the comments (-- to a line feed, /* to */) that lead it"
 
-	| text words |
+	| text i n words |
 	text := sql isString
 		        ifTrue: [ sql ]
-		        ifFalse: [ sql utf8Decoded ].
-	words := (text first: (text size min: 64)) substrings: ' ;(' , String crlf , String tab.
+		        ifFalse: [ sql asString ].
+	n := text size.
+	i := 1.
+	[
+	[ i <= n and: [ (text at: i) isSeparator ] ] whileTrue: [ i := i + 1 ].
+	i < n and: [ ((text at: i) = $- and: [ (text at: i + 1) = $- ]) or: [ (text at: i) = $/ and: [ (text at: i + 1) = $* ] ] ] ] whileTrue: [
+		| end |
+		(text at: i) = $-
+			ifTrue: [
+				end := text indexOf: Character lf startingAt: i.
+				i := end = 0
+					     ifTrue: [ n + 1 ]
+					     ifFalse: [ end + 1 ] ]
+			ifFalse: [
+				end := text indexOfSubCollection: '*/' startingAt: i + 2.
+				i := end = 0
+					     ifTrue: [ n + 1 ]
+					     ifFalse: [ end + 2 ] ] ].
+	words := (text copyFrom: i to: (n min: i + 63)) substrings: ' ;(' , String crlf , String tab.
 	^ (words first: (words size min: 2)) collect: [ :each | each asUppercase ]
 ]
 
@@ -249,8 +281,10 @@ SQLiteStatement >> executeMany: aCollection [
 
 	^ connection transaction: [
 		  | before |
+		  self checkUsable.
 		  before := connection totalChanges.
 		  aCollection do: [ :values |
+			  self checkUsable.
 			  self primBind: values.
 			  self runToEnd ].
 		  connection totalChanges - before ]
@@ -302,7 +336,7 @@ SQLiteStatement >> fetch: maxRows execution: startExecution collect: aBoolean [
 		ifTrue: [
 			self readInfo.
 			true ]
-		ifFalse: [ (self isBusy: answer) and: [ (self mustRollback: answer header: header) not and: [ connection waitBusySince: (start ifNil: [ start := Time millisecondClockValue ]) ] ] ] ]
+		ifFalse: [ (self isRetriedBusy: answer) and: [ (self mustRollback: answer header: header) not and: [ connection waitBusySince: (start ifNil: [ start := Time millisecondClockValue ]) ] ] ] ]
 		whileTrue.
 	(answer = 100 or: [ answer = -2 ]) ifTrue: [
 		isRunning := true.
@@ -331,12 +365,35 @@ SQLiteStatement >> hasCursor [
 
 { #category : 'private' }
 SQLiteStatement >> isBusy: answer [
+	"BUSY or LOCKED: the plugin did not reset me"
+
 	^ answer > 0 and: [ (answer bitAnd: 255) = 5 or: [ (answer bitAnd: 255) = 6 ] ]
+]
+
+{ #category : 'private' }
+SQLiteStatement >> isRetriedBusy: answer [
+	"BUSY only: SQLITE_LOCKED (6) comes from another statement of my own connection (the plugin has no shared cache), which cannot advance while this process holds the connection's Mutex and waits, so a retry could never succeed"
+
+	^ answer > 0 and: [ (answer bitAnd: 255) = 5 ]
 ]
 
 { #category : 'testing' }
 SQLiteStatement >> isClosed [
 	^ handle isNil
+]
+
+{ #category : 'testing' }
+SQLiteStatement >> isOfThisSession [
+	"Whether I was prepared in the current session of the image (a restart makes every handle of before stale)"
+
+	^ session == SQLitePrimitives session
+]
+
+{ #category : 'private' }
+SQLiteStatement >> forgetOwnLimits [
+	"Use my connection's limits again (the cache does it before keeping me, so that a timeout: or textMode: given to me does not reach its later users)"
+
+	limits := nil
 ]
 
 { #category : 'info' }
@@ -358,7 +415,7 @@ SQLiteStatement >> isReturningWrite [
 	^ returningWrite ifNil: [
 		  returningWrite := columnCount > 0 and: [
 			                    isReadOnly not and: [
-				                    #( 'INSERT' 'UPDATE' 'DELETE' 'REPLACE' 'WITH' ) includes: ((self class firstWordsOf: sql)
+				                    #( 'INSERT' 'UPDATE' 'DELETE' 'REPLACE' 'WITH' ) includes: ((self class firstWordsOf: (ownText ifNil: [ sql ]))
 						                     ifEmpty: [ '' ]
 						                     ifNotEmpty: [ :words | words first ]) ] ] ]
 ]
@@ -593,16 +650,17 @@ SQLiteStatement >> runToEnd [
 ]
 
 { #category : 'private' }
-SQLiteStatement >> setConnection: aConnection handle: anInteger sql: aString info: infoWords register: aBoolean [
+SQLiteStatement >> setConnection: aConnection handle: anInteger sql: aString text: textOrNil info: infoWords register: aBoolean [
 	connection := aConnection.
 	handle := anInteger.
 	session := SQLitePrimitives session.
 	sql := aString.
+	ownText := textOrNil == aString ifFalse: [ textOrNil ].
 	columnCount := infoWords at: 3.
 	parameterCount := infoWords at: 4.
 	isReadOnly := (infoWords at: 5) = 1.
 	isExplain := (infoWords at: 6) ~= 0.
-	isControl := self class isTransactionControl: sql.
+	isControl := self class isTransactionControl: (ownText ifNil: [ sql ]).
 	elapsedUs := 0.
 	isRunning := false.
 	isRegistered := aBoolean.

@@ -77,11 +77,6 @@ SQLiteError class >> forStatus: anInteger [
 		^ (SQLiteMisuse new setCode: -7 extendedCode: -7)
 			  messageText: 'the connection is the destination of a live backup';
 			  yourself ].
-	anInteger = -9 ifTrue: [
-		^ (SQLiteInterrupted new setCode: -9 extendedCode: -9)
-			  reason: #user;
-			  messageText: 'interrupted by the user';
-			  yourself ].
 	anInteger = -10 ifTrue: [
 		^ (SQLiteMisuse new setCode: -10 extendedCode: -10)
 			  messageText: 'the statement was reset under its cursor';

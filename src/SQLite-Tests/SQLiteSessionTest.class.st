@@ -345,3 +345,16 @@ SQLiteSessionTest >> testTrackChangesDuring [
 	self should: [ SQLiteChangeset bytes: 'x' ] raise: SQLiteArgumentError.
 	self should: [ (SQLiteChangeset bytes: #[ 84 1 2 3 ]) changes ] raise: SQLiteError
 ]
+
+{ #category : 'tests' }
+SQLiteSessionTest >> testTableFilterEmpty [
+	"tables: #() applies no table (nil applies every table)"
+
+	| changeset target |
+	target := self copyOfDb.
+	changeset := db trackChangesDuring: [ db execute: 'INSERT INTO t VALUES (4, ''four'', 40)' ].
+	target apply: changeset policy: (SQLiteConflictPolicy default tables: #(  ); yourself).
+	self assert: (target valueOf: 'SELECT count(*) FROM t') equals: 3.
+	target apply: changeset policy: (SQLiteConflictPolicy default tables: nil; yourself).
+	self assert: (target valueOf: 'SELECT count(*) FROM t') equals: 4
+]

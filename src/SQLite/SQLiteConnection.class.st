@@ -1,17 +1,19 @@
 "
 I am a connection to an SQLite database: a file, or memory (`SQLite open:`, `SQLite memory`, `SQLite openUntrusted:`). My statements run on the VM thread, in batches of rows: the image runs between the calls of the plugin, and the `timeout` of my `limits` (none by default) cuts a statement inside SQLite.
 
-- running: `execute:` (a script: every statement run to its end, rows discarded; answers the changes of the last), `execute:with:` (one statement with its parameters, an Array or a Dictionary of names), `execute:withAll:` (one statement for each collection of parameters, in one transaction; answers the total changes), `insert:with:` (answers the rowid of the row inserted);
+- running: `execute:` (a script: every statement run to its end, rows discarded, each classified by its own text; answers the changes of the last), `execute:with:` (one statement with its parameters, an Array or a Dictionary of names), `execute:withAll:` (one statement for each collection of parameters, in one transaction; answers the total changes), `insert:with:` (answers the rowid of the row inserted);
 - querying: `query:` and `query:with:` (a `SQLiteCursor`), `query:do:`, `query:with:do:`, `query:with:collect:`, `rowsOf:`, `rowsOf:with:` (an Array of `SQLiteRow`), `valueOf:`, `valueOf:with:` (the first column of the first row, or nil); every block form closes its cursor;
 - statements: `prepare:` (a `SQLiteStatement` that the caller releases), `prepare:do:`; the one-shot forms take their statements from my `statementCache` (32 by default, `statementCacheSize:`);
 - results: `lastInsertRowId`, `changes`, `totalChanges`, `isInTransaction`, `info`;
 - transactions: `transaction:` (BEGIN, COMMIT at the end, ROLLBACK on an error or a non-local return; nested ones are savepoints), `immediateTransaction:` (BEGIN IMMEDIATE: the form for a read-modify-write, since two deferred transactions that both read and then write deadlock), `exclusiveTransaction:`;
-- limits: `limits`, `limits:`, `limitAt:`, `limitAt:put:`, `timeout:`, `timeSlice:`, `busyTimeout`, `busyTimeout:`; switches: `foreignKeys:`, `allowAttach:`, `defensive:`, `trustedSchema:`, `floatDigits:`; values: `bindConverter:forClass:`;
+- limits: `limits`, `limits:`, `limitAt:`, `limitAt:put:`, `timeout`, `timeout:`, `timeSlice`, `timeSlice:`, `busyTimeout`, `busyTimeout:`; switches: `foreignKeys:`, `allowAttach:`, `defensive:`, `trustedSchema:`, `floatDigits:`; values: `bindConverter:forClass:`;
 - schema: `tableNames`, `columnNamesOf:`;
 - images: `serialize`, `serialize:` (a ByteArray of a schema), `deserialize:`, `deserialize:readOnly:` (replace `main` by a database image), `exportBytes` (a ByteArray of `main` through a backup into a temporary file: the export that scales on WebAssembly), `backupTo:`, `backupTo:progress:`, `backupTo:schema:from:` (a whole backup into another connection, holding both connections), `newBackupTo:`, `newBackupTo:do:` (a `SQLiteBackup` stepped by the caller);
 - blobs: `blobOn:column:row:`, `blobOn:column:row:writable:`, `blobOn:column:row:do:`, `blobOn:column:row:writable:do:` (a `SQLiteBlob`, SQLite's incremental I/O on one value);
 - sessions: `newSession`, `newSessionOn:`, `newSessionDo:` (a `SQLiteSession` recording changes), `trackChangesDuring:` (the `SQLiteChangeset` of what a block did), `apply:`, `apply:policy:` (apply a changeset with a `SQLiteConflictPolicy`);
 - lifecycle: `close`, `isOpen`, `reopen`, `critical:`.
+
+A path is a String (relative to the working directory, resolved at the first open and kept), a FileReference or a FileLocator of the disk, or `':memory:'`, `''` or a `file:` URI.
 
 Every value is bound by its class: nil, Booleans (1 and 0), Integers (64 bits), Floats (not NaN), Strings and Symbols (UTF-8 TEXT), ByteArrays (BLOB), `SQLiteUtf8` (TEXT), Dates, Times and DateAndTimes (ISO-8601 text, `SQLiteValues`), and objects of a class I have a converter for; anything else signals `SQLiteArgumentError` before the statement runs.
 
@@ -29,7 +31,7 @@ A transaction belongs to the connection, not to a process. Every batch, every ca
 
 ## Busy
 
-The plugin never sleeps inside SQLite. A statement that finds the database locked by another connection is retried after a time slice, the other processes running meanwhile, until `busyTimeout`; only when a retry can succeed (`SQLiteBusy`).
+The plugin never sleeps inside SQLite. A statement that finds the database locked by another connection is retried after a time slice, the other processes running meanwhile, until `busyTimeout`; only when a retry can succeed (`SQLiteBusy`). `SQLiteLocked` (a conflict with another statement of the same connection, such as `DROP TABLE` inside `query:do:`) is signalled at once: that statement cannot advance while the caller waits.
 
 ## Lost transactions
 
@@ -37,7 +39,7 @@ When SQLite rolls back the transaction of a `transaction:` block by itself (a ti
 
 ## Image restart
 
-A connection does not survive a restart of the image (its transaction, temporary tables, memory database and pragmas are gone): after one every use signals `SQLiteClosed` (`#restart`); `reopen` opens it again from its path and options and applies its limits and switches again. Quitting the image closes every connection.
+A connection does not survive a restart of the image (its transaction, temporary tables, memory database and pragmas are gone): after one every use signals `SQLiteClosed` (`#restart`); `reopen` opens it again from its path and options and applies its limits and switches again (my `limits`: the last `limits:` and every `limitAt:put:` after it), with an empty statement cache. Quitting the image closes every connection. A connection of `SQLite fromBytes:` cannot be reopened once closed: its temporary file was deleted.
 "
 Class {
 	#name : 'SQLiteConnection',
@@ -57,7 +59,9 @@ Class {
 		'converters',
 		'children',
 		'closeReason',
-		'temporaryFile'
+		'temporaryFile',
+		'temporaryDeleted',
+		'resolvedPath'
 	],
 	#category : 'SQLite-Core',
 	#package : 'SQLite',
@@ -104,13 +108,10 @@ SQLiteConnection >> allowAttach: anInteger [
 
 { #category : 'private' }
 SQLiteConnection >> applySettings [
-	"Apply my limits' SQL limits, then the settings made since open (inside critical:)"
+	"Apply my limits' SQL limits (the one record of the limits in effect: limits: and limitAt:put: both write it), then the switches set since open (inside critical:)"
 
-	limits sqlLimits doWithIndex: [ :value :i | value ifNotNil: [ self primSetLimit: i - 1 value: value ] ].
-	settings keysAndValuesDo: [ :key :setting |
-		setting first = #limit
-			ifTrue: [ self primSetLimit: setting second value: setting third ]
-			ifFalse: [ self primDbConfig: setting second value: setting third ] ]
+	limits sqlLimits doWithIndex: [ :value :i | value ifNotNil: [ self primSetLimit: i - 1 value: (value min: SmallInteger maxVal) ] ].
+	settings keysAndValuesDo: [ :key :setting | self primDbConfig: setting second value: setting third ]
 ]
 
 { #category : 'values' }
@@ -322,7 +323,13 @@ SQLiteConnection >> execute: sql [
 						            ifFalse: [ tail ] ]
 				  ifFalse: [
 					  | statement |
-					  statement := SQLiteStatement connection: self handle: answer sql: sql info: info register: false.
+					  statement := SQLiteStatement
+						               connection: self
+						               handle: answer
+						               sql: sql
+						               text: (text copyFrom: offset + 1 to: tail)
+						               info: info
+						               register: false.
 					  [ statement runToEnd ] ensure: [ statement release ].
 					  tail > offset ifFalse: [ ^ SQLiteInternalError new signal: 'sqlite.st bug: the script walk did not advance at ' , offset printString ].
 					  offset := tail ] ].
@@ -467,14 +474,13 @@ SQLiteConnection >> limitAt: aSymbol put: anInteger [
 
 { #category : 'private' }
 SQLiteConnection >> limitIndex: anIndex put: anInteger [
-	"Inside critical: set the limit of the 0-based index and remember it for reopen"
+	"Inside critical: set the limit of the 0-based index and record it in my limits, which reopen applies again"
 
+	| previous |
 	self checkUsable.
-	settings at: (SQLitePrimitives limitNames at: anIndex + 1) put: {
-			#limit.
-			anIndex.
-			anInteger }.
-	^ self primSetLimit: anIndex value: (anInteger min: SmallInteger maxVal)
+	previous := self primSetLimit: anIndex value: (anInteger min: SmallInteger maxVal).
+	limits limitAt: (SQLitePrimitives limitNames at: anIndex + 1) put: anInteger.
+	^ previous
 ]
 
 { #category : 'private' }
@@ -494,13 +500,19 @@ SQLiteConnection >> limits [
 
 { #category : 'limits' }
 SQLiteConnection >> limits: anSQLiteLimits [
-	"Take a copy of anSQLiteLimits and apply its SQL limits"
+	"Take a copy of anSQLiteLimits and apply its SQL limits: a nil one goes back to the plugin's value at open.  It replaces every limit set before (limitAt:put: included), now and at reopen"
 
+	| new |
+	new := anSQLiteLimits copy.
 	self critical: [
-		limits := anSQLiteLimits copy.
 		handle ifNotNil: [
+			| atOpen |
 			self checkUsable.
-			limits sqlLimits doWithIndex: [ :value :i | value ifNotNil: [ self primSetLimit: i - 1 value: value ] ] ] ]
+			atOpen := SQLitePrimitives pluginInfo ifNotNil: [ :info | info at: 18 ].
+			new sqlLimits doWithIndex: [ :value :i |
+				(value ifNil: [ atOpen ifNotNil: [ atOpen at: i ] ]) ifNotNil: [ :effective |
+					self primSetLimit: i - 1 value: (effective min: SmallInteger maxVal) ] ] ].
+		limits := new ]
 ]
 
 { #category : 'private' }
@@ -591,13 +603,20 @@ SQLiteConnection >> open [
 
 { #category : 'private' }
 SQLiteConnection >> openPath [
-	"The path the plugin opens: ':memory:', '' and file: URIs as they are; a FileReference or another String as an absolute path (on Windows with the \\?\ prefix)"
+	"The path the plugin opens: ':memory:', '' and file: URIs as they are; another String as an absolute path, resolved against the working directory at the first open and kept (so that reopen opens the same file after a restart from another directory); a FileReference or a FileLocator (resolved at each open) of the disk as its absolute path; on Windows with the \\?\ prefix"
 
 	| name |
 	(path isString and: [ path = ':memory:' or: [ path isEmpty or: [ path beginsWith: 'file:' ] ] ]) ifTrue: [ ^ path ].
-	name := (path isString or: [ path isKindOf: FileReference ])
-		        ifTrue: [ path asFileReference fullName ]
-		        ifFalse: [ ^ SQLiteArgumentError signal: 'a path is a String or a FileReference' value: path ].
+	path isString
+		ifTrue: [ name := resolvedPath ifNil: [ resolvedPath := path asFileReference fullName ] ]
+		ifFalse: [
+			| reference |
+			(path isKindOf: AbstractFileReference) ifFalse: [
+				^ SQLiteArgumentError signal: 'a path is a String, a FileReference or a FileLocator' value: path ].
+			reference := path asFileReference.
+			reference fileSystem isDiskFileSystem ifFalse: [
+				^ SQLiteArgumentError signal: 'SQLite opens files of the disk only, not of ' , reference fileSystem printString value: path ].
+			name := reference fullName ].
 	OSPlatform current isWindows ifFalse: [ ^ name ].
 	(name beginsWith: '\\?\') ifTrue: [ ^ name ].
 	(name beginsWith: '\\') ifTrue: [ ^ '\\?\UNC\' , (name allButFirst: 2) ].
@@ -623,7 +642,7 @@ SQLiteConnection >> prepare: text from: offset info: info sql: sql [
 
 { #category : 'private' }
 SQLiteConnection >> prepare: text from: offset info: info sql: sql ifError: aBlock [
-	"Inside critical: a statement handle of text from offset, or 0 (no statement); retried while busy; the error of any other answer is passed to aBlock"
+	"Inside critical: a statement handle of text from offset, or 0 (no statement); retried while busy (not while locked: SQLITE_LOCKED comes from a statement of this connection, which cannot advance meanwhile); the error of any other answer is passed to aBlock"
 
 	| answer start error |
 	[
@@ -636,7 +655,7 @@ SQLiteConnection >> prepare: text from: offset info: info sql: sql ifError: aBlo
 		          info: info.
 	answer sqliteFailed ifTrue: [ ^ answer signal ].
 	(answer between: 1 and: 16rFFFFFFFF) and: [
-		((answer bitAnd: 255) = 5 or: [ (answer bitAnd: 255) = 6 ]) and: [ self waitBusySince: (start ifNil: [ start := Time millisecondClockValue ]) ] ] ]
+		(answer bitAnd: 255) = 5 and: [ self waitBusySince: (start ifNil: [ start := Time millisecondClockValue ]) ] ] ]
 		whileTrue.
 	(answer = 0 or: [ SQLitePrimitives isHandle: answer ]) ifTrue: [ ^ answer ].
 	error := answer < 0
@@ -759,10 +778,17 @@ SQLiteConnection >> removeChild: anObject [
 
 { #category : 'lifecycle' }
 SQLiteConnection >> reopen [
-	"Open me again from my path and options (after a restart of the image, or to start afresh), and apply my limits and switches again; my old statements stay closed"
+	"Open me again from my path and options (after a restart of the image, or to start afresh), and apply my limits and switches again; my old statements stay closed, and my statement cache is emptied.  A connection of SQLite fromBytes: cannot be reopened once closed: its file was deleted"
 
 	self critical: [
-		self isOpen ifTrue: [ self closeHandle ].
+		temporaryDeleted == true ifTrue: [
+			^ SQLiteClosed new
+				  reason: #closed;
+				  signal: 'the temporary file of SQLite fromBytes: was deleted when the connection was closed: it cannot be reopened' ].
+		self isOpen
+			ifTrue: [ self closeHandle ]
+			ifFalse: [ self markClosed: #restart ].
+		cache forget.
 		handle := nil.
 		self open ]
 ]
@@ -871,6 +897,20 @@ SQLiteConnection >> timeSlice: aDurationOrInteger [
 	"End a batch between two rows after this time (nil: the plugin's default; 0: never)"
 
 	limits timeSlice: aDurationOrInteger
+]
+
+{ #category : 'limits' }
+SQLiteConnection >> timeSlice [
+	"The time slice of a batch in milliseconds (nil: the plugin's default; 0: none)"
+
+	^ limits timeSlice
+]
+
+{ #category : 'limits' }
+SQLiteConnection >> timeout [
+	"The time one execution of a statement may spend in SQLite, in milliseconds, or nil (none)"
+
+	^ limits timeout
 ]
 
 { #category : 'limits' }
@@ -1017,7 +1057,7 @@ SQLiteConnection >> apply: aChangeset policy: aPolicy [
 			            header: header.
 		  answer sqliteFailed ifTrue: [ ^ answer signal ].
 		  aPolicy noteLog: log header: header.
-		  (answer > 0 and: [ ((answer bitAnd: 255) = 5 or: [ (answer bitAnd: 255) = 6 ]) and: [ (header at: 5) = 1 ] ]) and: [
+		  (answer > 0 and: [ (answer bitAnd: 255) = 5 and: [ (header at: 5) = 1 ] ]) and: [
 			  self waitBusySince: (start ifNil: [ start := Time millisecondClockValue ]) ] ] whileTrue.
 		  answer = 0 ifTrue: [ ^ header at: 1 ].
 		  error := answer = -1
@@ -1121,6 +1161,7 @@ SQLiteConnection >> deleteTemporaryFile [
 	| file |
 	file := temporaryFile ifNil: [ ^ self ].
 	temporaryFile := nil.
+	temporaryDeleted := true.
 	SQLite deleteDatabaseFile: file
 ]
 

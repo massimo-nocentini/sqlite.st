@@ -122,3 +122,18 @@ SQLiteSerializeTest >> testSchemas [
 	self should: [ db serialize: 'nosuch' ] raise: SQLiteError.
 	self should: [ db serialize: #( 1 ) ] raise: SQLiteArgumentError
 ]
+
+{ #category : 'tests' }
+SQLiteSerializeTest >> testFromBytesCannotBeReopened [
+	"its temporary file was deleted at close: reopen must not create an empty database there"
+
+	| copy file |
+	copy := self track: (SQLite fromBytes: db exportBytes).
+	file := (copy info at: #filename) asFileReference.
+	self assert: (copy valueOf: 'SELECT count(*) FROM t') equals: 3.
+	copy close.
+	self deny: file exists.
+	self should: [ copy reopen ] raise: SQLiteClosed.
+	self deny: copy isOpen.
+	self deny: file exists
+]

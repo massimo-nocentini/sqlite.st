@@ -186,3 +186,47 @@ SQLiteLifecycleTest >> testRestartClosesBlobsAndSessions [
 	self should: [ blob contents ] raise: SQLiteClosed withExceptionDo: [ :error | self assert: error reason equals: #restart ].
 	self should: [ session isEmpty ] raise: SQLiteClosed withExceptionDo: [ :error | self assert: error reason equals: #restart ]
 ]
+
+{ #category : 'tests' }
+SQLiteLifecycleTest >> testReopenAfterARealRestart [
+	"reopen right after a restart (nothing used before it) empties the statement cache: the statements of before are unknown to the plugin of a real restart"
+
+	| db old |
+	db := self open: 'restart2.db'.
+	db execute: 'CREATE TABLE t(x)'.
+	db execute: 'INSERT INTO t VALUES (?)' with: #( 1 ).
+	db transaction: [ db execute: 'INSERT INTO t VALUES (?)' with: #( 2 ) ].
+	self assert: db statementCache size > 0.
+	old := db handle.
+	SQLitePrimitives testHook: #session value: Object new.
+	"what a real restart does: the plugin knows no handle of before"
+	SQLitePrimitives primRelease: old.
+	db reopen.
+	self handle: db handle.
+	self assert: db statementCache size equals: 0.
+	db execute: 'INSERT INTO t VALUES (?)' with: #( 3 ).
+	db transaction: [ db execute: 'INSERT INTO t VALUES (?)' with: #( 4 ) ].
+	self assert: (db valueOf: 'SELECT count(*) FROM t') equals: 4
+]
+
+{ #category : 'tests' }
+SQLiteLifecycleTest >> testReopenKeepsTheLimitsInEffect [
+	| db atOpen |
+	db := self open: 'limits.db'.
+	db limitAt: #column put: 50.
+	db limits: (db limits limitAt: #column put: 200; yourself).
+	self assert: (db limitAt: #column) equals: 200.
+	db reopen.
+	self assert: (db limitAt: #column) equals: 200.
+	self assert: (db limits limitAt: #column) equals: 200.
+	"a nil limit goes back to the plugin's value at open, now and at reopen"
+	atOpen := (SQLite pluginInfo at: #limitsAtOpen) at: 4.
+	db limits: (db limits limitAt: #exprDepth put: 10; yourself).
+	self assert: (db limitAt: #exprDepth) equals: 10.
+	db limits: (db limits limitAt: #exprDepth put: nil; yourself).
+	self assert: (db limitAt: #exprDepth) equals: atOpen.
+	db limitAt: #exprDepth put: 20.
+	db reopen.
+	self assert: (db limitAt: #exprDepth) equals: 20.
+	self assert: (db limitAt: #column) equals: 200
+]

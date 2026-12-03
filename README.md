@@ -45,13 +45,13 @@ db close
 
 ## Connections
 
-- `SQLite open: path` (a file, created when missing; a String relative to the image's working directory, or a FileReference), `SQLite memory`, `SQLite open: path options: #(#readOnly #uri #noFollow #dotfileLocks)`, `SQLite open: path do: [ :db | ... ]` (closed at the end), `SQLite openUntrusted: path` (read-only, `SQLiteLimits strict`, a `quick_check` before use; for files from elsewhere). `':memory:'`, `''` and `file:` URIs are passed as they are.
+- `SQLite open: path` (a file, created when missing; a String, a relative one resolved against the working directory at the first open and kept, so that `reopen` after a restart from another directory opens the same file; or a FileReference or FileLocator of the disk), `SQLite memory`, `SQLite open: path options: #(#readOnly #uri #noFollow #dotfileLocks)`, `SQLite open: path do: [ :db | ... ]` (closed at the end), `SQLite openUntrusted: path` (read-only, `SQLiteLimits strict`, a `quick_check` before use, bounded by 10 s; for files from elsewhere; `openUntrusted:limits:checkTimeout:` takes other limits and another bound: the check's time is in proportion to the file, about 1 s for 700 MB natively, and a check that times out signals `SQLiteTimeout`, not `SQLiteCorrupt`). `':memory:'`, `''` and `file:` URIs are passed as they are.
 - running: `execute:` (a script of any number of statements, rows discarded), `execute:with:` (one statement; a second one signals `SQLiteArgumentError`), `execute:withAll:` (one statement per collection of parameters, in one transaction), `insert:with:` (answers the rowid);
 - querying: `query:` / `query:with:` (a `SQLiteCursor`), `query:do:`, `query:with:collect:`, `rowsOf:`, `valueOf:` (the first column of the first row, or nil). Every block form closes its cursor;
 - statements: `prepare:` (a `SQLiteStatement`: `bind:`, `execute`, `executeWith:`, `executeMany:`, `cursor`, `cursorWith:`, `reset`, `release`), `prepare:do:`. The one-shot forms keep their prepared statements in a cache of 32 per connection (`statementCacheSize:`);
 - transactions: `transaction:` (BEGIN, COMMIT at the end, ROLLBACK on an error or a non-local return; nested ones are savepoints), `immediateTransaction:` (the form for a read-modify-write: two deferred transactions that both read then write deadlock), `exclusiveTransaction:`;
 - results: `lastInsertRowId`, `changes`, `totalChanges`, `isInTransaction`, `info`; schema: `tableNames`, `columnNamesOf:`;
-- limits: `limits:`, `limitAt:put:`, `timeout:`, `timeSlice:`, `busyTimeout:`; switches: `foreignKeys:`, `allowAttach:`, `defensive:`, `trustedSchema:`, `floatDigits:`;
+- limits: `limits` / `limits:`, `limitAt:` / `limitAt:put:`, `timeout` / `timeout:`, `timeSlice` / `timeSlice:`, `busyTimeout` / `busyTimeout:`; switches: `foreignKeys:`, `allowAttach:`, `defensive:`, `trustedSchema:`, `floatDigits:`;
 - images, backups, blobs and sessions: see below;
 - lifecycle: `close`, `isOpen`, `reopen`.
 
@@ -121,15 +121,15 @@ The plugin's SQLite has FTS5 (with the `porter`, `unicode61`, `ascii` and `trigr
 
 ## Blocking, time slices and timeouts
 
-A statement runs on the VM thread: while SQLite steps it nothing else of the image runs. Rows come back in batches (256 rows, 1 MiB, or a time slice of 50 ms natively and 20 ms on WebAssembly), and a cursor yields to the other processes after a batch the slice ended. A timeout (`db timeout: 2 seconds`, or `statement timeout:`) cuts a statement inside SQLite after that much SQLite time in one execution: `SQLiteTimeout`, the statement restarts at its next execution, and a cut write inside a transaction rolls the whole transaction back.
+A statement runs on the VM thread: while SQLite steps it nothing else of the image runs. Rows come back in batches (256 rows, 1 MiB, or a time slice of 50 ms natively and 20 ms on WebAssembly), and a cursor yields to the other processes after a batch the slice ended. A timeout (`db timeout: 2 seconds`, or `statement timeout:`, which a statement of the connection's cache drops when it goes back to the cache) cuts a statement inside SQLite after that much SQLite time in one execution: `SQLiteTimeout`, the statement restarts at its next execution, and a cut write inside a transaction rolls the whole transaction back.
 
 ## Busy databases and processes
 
-The plugin never sleeps inside SQLite: a statement that finds the file locked by another connection is retried after a time slice, the image's other processes running meanwhile, until `busyTimeout` (5 s); only when a retry can succeed (in autocommit, or `BEGIN IMMEDIATE`/`EXCLUSIVE`, `COMMIT`, `END`, `RELEASE`, a prepare); otherwise `SQLiteBusy` with `mustRollback`, and `transaction:` rolls back. A connection is shared by the processes of the image through its Mutex: a cursor holds it for one batch, `transaction:` for its whole block; a process waits at most `busyTimeout` for it, then `SQLiteBusy` with the reason `#inUse` (for example a process stopped in a debugger inside `transaction:`).
+The plugin never sleeps inside SQLite: a statement that finds the file locked by another connection is retried after a time slice, the image's other processes running meanwhile, until `busyTimeout` (5 s); only when a retry can succeed (in autocommit, or `BEGIN IMMEDIATE`/`EXCLUSIVE`, `COMMIT`, `END`, `RELEASE`, a prepare; each statement of a script is classified by its own text, after its leading comments); otherwise `SQLiteBusy` with `mustRollback`, and `transaction:` rolls back. `SQLiteLocked` (a conflict with another statement of the same connection, such as `DROP TABLE` inside `query:do:`) comes at once: that statement cannot advance while the caller waits. A connection is shared by the processes of the image through its Mutex: a cursor holds it for one batch, `transaction:` for its whole block; a process waits at most `busyTimeout` for it, then `SQLiteBusy` with the reason `#inUse` (for example a process stopped in a debugger inside `transaction:`).
 
 ## Lifecycle
 
-`close` closes a connection and its statements, blobs, backups and sessions at once; what nobody holds is closed by its finalizer; quitting the image closes every connection. A connection does not survive a restart of the image: its use then signals `SQLiteClosed` (`#restart`), and `reopen` opens it again from its path and options with its limits and switches. `SQLite releaseAll` closes every connection.
+`close` closes a connection and its statements, blobs, backups and sessions at once; what nobody holds is closed by its finalizer; quitting the image closes every connection. A connection does not survive a restart of the image: its use then signals `SQLiteClosed` (`#restart`), and `reopen` opens it again from its path and options with its limits (the last `limits:` and every `limitAt:put:` after it) and switches, and an empty statement cache. A connection of `SQLite fromBytes:` cannot be reopened once closed (its temporary file was deleted): `reopen` signals `SQLiteClosed`. `SQLite releaseAll` closes every connection.
 
 ## The plugin
 
@@ -149,7 +149,7 @@ SQLite heapLimit.          "SQLite's process-wide hard heap limit: 1 GiB nativel
 
 `SQLiteLimits` is the value object a connection copies: rows per batch (256), byte cap per batch (1 MiB), time slice (the plugin's default: 50 ms natively, 20 ms on WebAssembly), timeout (none by default), text mode (`#string`, `#strict` or `#utf8`), busy timeout (5 s) and SQLite's SQL limits, which the plugin clamps to per-platform caps. `SQLiteLimits strict` has sqlite.org's small limits for untrusted SQL or files and a timeout of 1 s.
 
-There is no default timeout. On the web VM a single step longer than about 3 s triggers the page's Stop watchdog, which replaces the worker and loses the unsaved changes: set a timeout there (for example `connection timeout: 2 seconds`) for long or untrusted queries. Natively a runaway statement (an endless recursive CTE) blocks the image until it ends or the process is killed.
+There is no default timeout. On the web VM a step blocks the worker, and a Stop pressed during a step that does not end within about 3 s replaces the worker and loses the unsaved changes: set a timeout there (for example `connection timeout: 2 seconds`) for long or untrusted queries. Natively a runaway statement (an endless recursive CTE) blocks the image until it ends or the process is killed.
 
 ## Errors
 
@@ -159,11 +159,11 @@ When SQLite rolls back the transaction of a `transaction:` block by itself (a ti
 
 ## WebAssembly
 
-The plugin is built into the WebAssembly VMs. On the node VM files are the host's (no fsync, no locks between processes: one process per database file, or `SQLite open: path options: #(#dotfileLocks)`). On the web VM files live in memory and are stored with the image: a COMMIT is durable only at the next image save (`SQLite persistence` is `#onImageSave`), so keep the default journal and export with `exportBytes`. There is no default timeout anywhere: on the web VM a single step longer than about 3 s triggers the page's Stop watchdog, which replaces the worker and loses the unsaved changes, so set one there (`db timeout: 2 seconds`) for long or untrusted queries.
+The plugin is built into the WebAssembly VMs. On the node VM files are the host's (no fsync, no locks between processes: one process per database file, or `SQLite open: path options: #(#dotfileLocks)`). On the web VM files live in memory and are stored with the image: a COMMIT is durable only at the next image save (`SQLite persistence` is `#onImageSave`), so keep the default journal and export with `exportBytes`. There is no default timeout anywhere: on the web VM a Stop pressed during a step that does not end within about 3 s replaces the worker and loses the unsaved changes, so set one there (`db timeout: 2 seconds`) for long or untrusted queries.
 
 ## Tests
 
-`SQLite-Tests`: 177 tests in 19 classes (open, values, statements, cursors, transactions, timeouts, busy databases, processes, the lifecycle, persistence, backups, blobs, images, sessions and changesets, the extensions, a checklist of the behaviours Pharo-SQLite3's tests check, the contract of the 34 primitives, the packages themselves, and the unavailable plugin). With the plugin all 177 pass on Pharo 12, 13, 14 and 15 (about 7 s); without it 18 pass and 159 skip themselves ("SQLitePlugin not available"). Every statement of the tests has a timeout, every wait is bounded. In pharo-vm, `plugins/SQLitePlugin/tests/run-st-tests.sh <vm-dir> <image>` loads the packages and runs them (`SQLITE_EXPECT_PLUGIN=no` for a VM without the plugin).
+`SQLite-Tests`: 191 tests in 19 classes (open, values, statements, cursors, transactions, timeouts, busy databases, processes, the lifecycle, persistence, backups, blobs, images, sessions and changesets, the extensions, a checklist of the behaviours Pharo-SQLite3's tests check, the contract of the 34 primitives, the packages themselves, and the unavailable plugin). With the plugin all 191 pass on Pharo 12, 13, 14 and 15 (about 7 s); without it 18 pass and 173 skip themselves ("SQLitePlugin not available"). Every statement of the tests has a timeout, every wait is bounded. In pharo-vm, `plugins/SQLitePlugin/tests/run-st-tests.sh <vm-dir> <image>` loads the packages and runs them (`SQLITE_EXPECT_PLUGIN=no` for a VM without the plugin).
 
 ## Benchmarks
 
