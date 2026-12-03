@@ -1,5 +1,5 @@
 "
-I test the lifecycle of connections and statements: `close` closes the statements too (`SQLiteClosed`), finalization frees what nobody holds, `release` frees at once, an object of a previous session of the image is closed (`#restart`, through the test hook `#session`) and `reopen` brings a file database back with its limits and switches, `SQLite releaseAll` closes everything (`#released`), and the quit handler is registered.
+I test the lifecycle of connections, statements, blobs, backups and sessions: `close` closes the statements, blobs, backups and sessions too (`SQLiteClosed`; closing the destination of a backup ends it), finalization frees what nobody holds, `release` frees at once, an object of a previous session of the image is closed (`#restart`, through the test hook `#session`) and `reopen` brings a file database back with its limits and switches, `SQLite releaseAll` closes everything (`#released`), and the quit handler is registered.
 "
 Class {
 	#name : 'SQLiteLifecycleTest',
@@ -39,11 +39,13 @@ SQLiteLifecycleTest >> testCloseCascades [
 
 { #category : 'tests' }
 SQLiteLifecycleTest >> testFinalization [
-	| db before deadline |
+	| db before deadline kept |
 	db := self memory.
 	before := self liveStatements.
-	1 to: 20 do: [ :i | db prepare: 'SELECT ' , i printString ].
+	"kept until counted: a garbage collection in the loop would else finalize some already"
+	kept := (1 to: 20) collect: [ :i | db prepare: 'SELECT ' , i printString ].
 	self assert: self liveStatements equals: before + 20.
+	kept := nil.
 	deadline := Time millisecondClockValue + 5000.
 	[ self liveStatements > before and: [ Time millisecondClockValue < deadline ] ] whileTrue: [
 		Smalltalk garbageCollect.
@@ -111,4 +113,76 @@ SQLiteLifecycleTest >> testRestartAndReopen [
 	self assert: (db limitAt: #length) equals: 5000.
 	self assert: (db valueOf: 'PRAGMA foreign_keys') equals: 1.
 	self should: [ statement execute ] raise: SQLiteClosed
+]
+
+{ #category : 'tests' }
+SQLiteLifecycleTest >> testCloseCascadesToBlobsBackupsAndSessions [
+	| db other blob backup session statistics |
+	db := self memory.
+	db execute: 'CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB); INSERT INTO t VALUES (1, x''0102'')'.
+	other := self memory.
+	blob := db blobOn: 't' column: 'b' row: 1.
+	session := db newSession.
+	backup := db newBackupTo: other.
+	statistics := SQLite statistics.
+	self assert: (statistics at: #liveBlobs) >= 1.
+	self assert: (statistics at: #liveSessions) >= 1.
+	self assert: (statistics at: #liveBackups) >= 1.
+	db close.
+	self assert: blob isClosed.
+	self assert: session isClosed.
+	self assert: backup isClosed.
+	self should: [ blob contents ] raise: SQLiteClosed.
+	self should: [ session changeset ] raise: SQLiteClosed.
+	self should: [ backup step: 1 ] raise: SQLiteClosed.
+	"the destination of the backup is free again"
+	self assert: (other valueOf: 'SELECT 1') equals: 1.
+	blob close.
+	session close.
+	backup finish
+]
+
+{ #category : 'tests' }
+SQLiteLifecycleTest >> testDestinationCloseEndsTheBackup [
+	| db other backup |
+	db := self memory.
+	db execute: 'CREATE TABLE t(x); INSERT INTO t VALUES (1)'.
+	other := self memory.
+	backup := db newBackupTo: other.
+	other close.
+	self assert: backup isClosed.
+	self should: [ backup step: 1 ] raise: SQLiteClosed.
+	self assert: (db valueOf: 'SELECT x FROM t') equals: 1
+]
+
+{ #category : 'tests' }
+SQLiteLifecycleTest >> testFinalizationOfBlobsAndSessions [
+	| db before deadline live kept |
+	db := self memory.
+	db execute: 'CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB); INSERT INTO t VALUES (1, x''01'')'.
+	live := [ (SQLite statistics at: #liveBlobs) + (SQLite statistics at: #liveSessions) ].
+	before := live value.
+	kept := (1 to: 5) collect: [ :i | {
+			        (db blobOn: 't' column: 'b' row: 1).
+			        db newSession } ].
+	self assert: live value equals: before + 10.
+	kept := nil.
+	deadline := Time millisecondClockValue + 5000.
+	[ live value > before and: [ Time millisecondClockValue < deadline ] ] whileTrue: [
+		Smalltalk garbageCollect.
+		(Delay forMilliseconds: 20) wait ].
+	self assert: live value equals: before
+]
+
+{ #category : 'tests' }
+SQLiteLifecycleTest >> testRestartClosesBlobsAndSessions [
+	| db blob session |
+	db := self memory.
+	db execute: 'CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB); INSERT INTO t VALUES (1, x''01'')'.
+	blob := db blobOn: 't' column: 'b' row: 1.
+	session := db newSession.
+	self handle: db handle.
+	SQLitePrimitives testHook: #session value: Object new.
+	self should: [ blob contents ] raise: SQLiteClosed withExceptionDo: [ :error | self assert: error reason equals: #restart ].
+	self should: [ session isEmpty ] raise: SQLiteClosed withExceptionDo: [ :error | self assert: error reason equals: #restart ]
 ]

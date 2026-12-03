@@ -13,9 +13,12 @@ db close
 
 ## Core
 
-- `SQLite`: the facade (connections, availability, plugin information, statistics, heap limit, default limits, the quit handler);
-- `SQLiteConnection`: a connection, its one-shot forms, transactions, limits and switches;
+- `SQLite`: the facade (connections, database images, availability, plugin information, statistics, heap limit, default limits, the quit handler);
+- `SQLiteConnection`: a connection, its one-shot forms, transactions, limits and switches, images, backups, blobs and sessions;
 - `SQLiteStatement`: a prepared statement; `SQLiteCursor`: its rows, a batch at a time; `SQLiteRow` and `SQLiteColumns`: one row and the columns of a statement;
+- `SQLiteBackup`: a backup of one connection into another, stepped by the caller (`backupTo:` drives one by itself);
+- `SQLiteBlob`: incremental I/O on one value;
+- `SQLiteSession`: records changes; `SQLiteChangeset` (with `SQLiteChange`): a changeset or patchset, decoded, inverted, combined and applied; `SQLiteConflictPolicy` (with `SQLiteConflict`): how an apply resolves conflicts, and its log;
 - `SQLiteLimits`: the limits of a connection (rows per batch, byte cap, time slice, timeout, text mode, busy timeout, SQL limits);
 - `SQLiteValues`: dates and times as ISO-8601 text; `SQLiteUtf8`: a ByteArray bound as UTF-8 text.
 

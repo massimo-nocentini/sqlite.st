@@ -52,6 +52,7 @@ db close
 - transactions: `transaction:` (BEGIN, COMMIT at the end, ROLLBACK on an error or a non-local return; nested ones are savepoints), `immediateTransaction:` (the form for a read-modify-write: two deferred transactions that both read then write deadlock), `exclusiveTransaction:`;
 - results: `lastInsertRowId`, `changes`, `totalChanges`, `isInTransaction`, `info`; schema: `tableNames`, `columnNamesOf:`;
 - limits: `limits:`, `limitAt:put:`, `timeout:`, `timeSlice:`, `busyTimeout:`; switches: `foreignKeys:`, `allowAttach:`, `defensive:`, `trustedSchema:`, `floatDigits:`;
+- images, backups, blobs and sessions: see below;
 - lifecycle: `close`, `isOpen`, `reopen`.
 
 The plugin hardens every connection: SQLite's defensive mode, untrusted schemas off, ATTACH and `VACUUM INTO` off until `allowAttach:`, the pragmas `hard_heap_limit`, `soft_heap_limit`, `mmap_size` and `writable_schema` refused (`SQLiteAuth`), and a `file:` URI may not choose an unlocked VFS.
@@ -64,6 +65,60 @@ A cursor reads a batch of rows per call of the plugin; a `SQLiteRow` answers `at
 
 Reading, the storage class decides: NULL is nil, INTEGER an Integer, REAL a Float, TEXT a ByteString (every character up to U+00FF) or a WideString, BLOB a ByteArray. Binding: nil, Booleans (1 and 0), Integers of 64 bits, Floats (not NaN), Strings and Symbols, ByteArrays (BLOB), `aByteArray sqliteUtf8` (TEXT as it is), and `Date`, `Time`, `DateAndTime` as ISO-8601 text (`SQLiteValues`; a `DateAndTime` in UTC). Anything else signals `SQLiteArgumentError` unless the connection has a converter for its class: `db bindConverter: [ :fraction | fraction asFloat ] forClass: Fraction`. Invalid UTF-8 in TEXT reads as U+FFFD per byte, or signals `SQLiteTextError` in the text mode `#strict`, or comes as bytes in `#utf8`.
 
+## Backups and database images
+
+```smalltalk
+| db copy bytes |
+db := SQLite open: 'app.db'.
+copy := SQLite open: 'copy.db'.
+db backupTo: copy.                                           "the whole of main, 100 pages a step"
+db backupTo: copy progress: [ :remaining :total | Transcript show: remaining printString; cr ].
+db backupTo: copy schema: 'main' from: 'temp'.              "another schema"
+bytes := db serialize.                                       "a ByteArray: the bytes of the file"
+(SQLite deserialize: bytes) valueOf: 'SELECT count(*) FROM person'.   "an in-memory copy"
+bytes := db exportBytes.                                     "through a temporary file"
+(SQLite fromBytes: bytes) close                              "a temporary file, deleted at close"
+```
+
+- `backupTo:` holds both connections' Mutexes for the whole copy (taken in the order of their handles), so the image's other processes that use either connection wait for its end; it yields between steps and retries a busy step until `busyTimeout`. `newBackupTo:` (or `newBackupTo:do:`) answers a `SQLiteBackup` that the caller steps (`step: pages`, 1 to 1024; `remaining`, `pageCount`, `finish`); until it is finished the plugin refuses every statement on the destination (`SQLiteMisuse`, status `-7`).
+- `serialize` / `serialize: schema` answer a ByteArray of a database image; `deserialize:` / `deserialize:readOnly:` replace `main` by a copy of one (in SQLite's heap); `SQLite deserialize:` opens a new in-memory connection on one. SQLite refuses to replace `main` while a cursor reads it (`SQLiteBusy`); a corrupt image is taken, and its first query signals `SQLiteCorrupt`.
+- `exportBytes` (a backup into a temporary file, read and deleted) and `SQLite fromBytes:` / `fromBytes:readOnly:` (the bytes written to a temporary file that is deleted when the connection is closed) are the export and import that scale on WebAssembly, where SQLite's heap is at most 64 MiB: `SQLite memory` databases hold at most about 60 MiB there, about 30 MiB if they must be serialized.
+- Never copy a database file that a connection has open (with `FileReference` streams or another copy of SQLite in the process): POSIX locks are per process, and closing such a file drops SQLite's locks. Use `backupTo:` or `VACUUM INTO` (after `allowAttach:`).
+
+## Blobs
+
+```smalltalk
+db execute: 'CREATE TABLE files(id INTEGER PRIMARY KEY, data BLOB)'.
+db execute: 'INSERT INTO files(data) VALUES (zeroblob(?))' with: #(1048576).
+db blobOn: 'files' column: 'data' row: 1 writable: true do: [ :blob |
+	blob write: #[1 2 3] at: 0.
+	blob readFrom: 0 count: 3.                                   "#[1 2 3]"
+	blob size ]                                                  "1048576"
+```
+
+A `SQLiteBlob` reads and writes one value in place (SQLite's incremental I/O): `size`, `readFrom:count:`, `contents`, `write:at:` (offsets are 0-based bytes; a value cannot grow: a write past its end signals a `SQLiteError` with the code 1), `reopenAt:` another row, `close`. When its row changes, the blob expires (`isExpired`; the next read or write signals the code 4) and can only be closed. `blobOn:column:row:` is read-only.
+
+## Sessions, changesets and conflicts
+
+```smalltalk
+| changeset policy |
+changeset := db trackChangesDuring: [
+	db execute: 'UPDATE person SET name = upper(name) WHERE id = 1' ].
+changeset changes.                       "an Array of SQLiteChange: table, operation, old and new values"
+changeset applyTo: replica.               "the same change on another database"
+db apply: changeset inverted.             "undo it"
+policy := SQLiteConflictPolicy default onData: #replace; onNotFound: #omit; yourself.
+replica apply: changeset policy: policy.  "answers the conflicts seen; policy log lists them"
+```
+
+A `SQLiteSession` (`newSession`, `newSessionOn:`, `newSessionDo:`) records what its connection changes in the tables it is attached to (`attach:`, `attachAll`; a table needs a PRIMARY KEY), with `enabled:`, `indirect:`, `isEmpty`, `memoryUsed`, `changesetSize`, and answers a `SQLiteChangeset` (`changeset`, or the smaller `patchset`, which cannot be inverted). A changeset is a value (`bytes`): `changes` decodes it, `inverted` undoes it, `,` combines two, `applyTo:` applies it.
+
+An apply runs in C, bounded by the connection's timeout (a cut apply leaves nothing), with a `SQLiteConflictPolicy` for each kind of conflict: `onData:`, `onNotFound:`, `onConflict:`, `onConstraint:`, `onForeignKey:` with `#omit`, `#replace` (data and conflict only) or `#abort` (the default: nothing is applied, a `SQLiteError` with the code 4); `tables:` filters the tables, `ignoreNoop:`, `noSavepoint:` and `fkNoAction:` set SQLite's flags; after the apply, `log` holds its conflicts (`SQLiteConflict`: type, operation, table; at most `logSize`), `conflictCount` and `isLogComplete`. Changesets from untrusted sources are an attack surface: apply them with a timeout.
+
+## Extensions
+
+The plugin's SQLite has FTS5 (with the `porter`, `unicode61`, `ascii` and `trigram` tokenizers, `bm25`, `highlight`, `snippet`), R*Tree, the math functions (`sqrt`, `pow`, `log10`, `pi`, ...) and JSON (`json_extract`, `->`, `->>`, `json_each`, JSONB). Custom functions, collations, tokenizers and virtual tables written in Smalltalk are not possible: nothing calls back into the image.
+
 ## Blocking, time slices and timeouts
 
 A statement runs on the VM thread: while SQLite steps it nothing else of the image runs. Rows come back in batches (256 rows, 1 MiB, or a time slice of 50 ms natively and 20 ms on WebAssembly), and a cursor yields to the other processes after a batch the slice ended. A timeout (`db timeout: 2 seconds`, or `statement timeout:`) cuts a statement inside SQLite after that much SQLite time in one execution: `SQLiteTimeout`, the statement restarts at its next execution, and a cut write inside a transaction rolls the whole transaction back.
@@ -74,7 +129,7 @@ The plugin never sleeps inside SQLite: a statement that finds the file locked by
 
 ## Lifecycle
 
-`close` closes a connection and its statements at once; what nobody holds is closed by its finalizer; quitting the image closes every connection. A connection does not survive a restart of the image: its use then signals `SQLiteClosed` (`#restart`), and `reopen` opens it again from its path and options with its limits and switches. `SQLite releaseAll` closes every connection.
+`close` closes a connection and its statements, blobs, backups and sessions at once; what nobody holds is closed by its finalizer; quitting the image closes every connection. A connection does not survive a restart of the image: its use then signals `SQLiteClosed` (`#restart`), and `reopen` opens it again from its path and options with its limits and switches. `SQLite releaseAll` closes every connection.
 
 ## The plugin
 
@@ -102,9 +157,24 @@ There is no default timeout. On the web VM a single step longer than about 3 s t
 
 When SQLite rolls back the transaction of a `transaction:` block by itself (a timeout of a write, a single-row write that ran out of memory or disk), the error says so (`transactionRolledBack`), the block's later statements signal `SQLiteTransactionLost` instead of running in autocommit, and `transaction:` neither commits nor rolls back.
 
+## WebAssembly
+
+The plugin is built into the WebAssembly VMs. On the node VM files are the host's (no fsync, no locks between processes: one process per database file, or `SQLite open: path options: #(#dotfileLocks)`). On the web VM files live in memory and are stored with the image: a COMMIT is durable only at the next image save (`SQLite persistence` is `#onImageSave`), so keep the default journal and export with `exportBytes`. There is no default timeout anywhere: on the web VM a single step longer than about 3 s triggers the page's Stop watchdog, which replaces the worker and loses the unsaved changes, so set one there (`db timeout: 2 seconds`) for long or untrusted queries.
+
 ## Tests
 
-`SQLite-Tests`: the tests that need the plugin skip themselves without it. In pharo-vm, `plugins/SQLitePlugin/tests/run-st-tests.sh <vm-dir> <image>` loads the packages and runs them.
+`SQLite-Tests`: 177 tests in 19 classes (open, values, statements, cursors, transactions, timeouts, busy databases, processes, the lifecycle, persistence, backups, blobs, images, sessions and changesets, the extensions, a checklist of the behaviours Pharo-SQLite3's tests check, the contract of the 34 primitives, the packages themselves, and the unavailable plugin). With the plugin all 177 pass on Pharo 12, 13, 14 and 15 (about 7 s); without it 18 pass and 159 skip themselves ("SQLitePlugin not available"). Every statement of the tests has a timeout, every wait is bounded. In pharo-vm, `plugins/SQLitePlugin/tests/run-st-tests.sh <vm-dir> <image>` loads the packages and runs them (`SQLITE_EXPECT_PLUGIN=no` for a VM without the plugin).
+
+## Benchmarks
+
+`SQLiteBenchmark run` (package `SQLite-Benchmarks`, group `Benchmarks`, not loaded by default) prints a table. On 2026-12-03, Pharo 15, the native VM of pharo-vm (pharo-12-sqlite, SQLite 3.54.1 at `-O2`), Linux x86_64, Intel Xeon Gold 6238R at 2.20 GHz:
+
+- read 200,000 rows of 6 columns (small and 62-bit integers, a REAL, ASCII and Greek text, 16-byte blobs or NULL): 1,470 ns per row one row per call, 547 ns in batches of 16, 480 ns in batches of 256 (the default), 489 ns in batches of 4096;
+- insert 100,000 rows of 3 columns in one transaction with a reused statement: 2.2 us per row;
+- 100,000 primary key lookups through `valueOf:with:` (the statement cache): 11.2 us per lookup;
+- an FTS5 query (`alpha AND beta NOT gamma`) over 20,000 documents of 12 words: 1.0 ms per query.
+
+Most of the time per row is the image's: building the rows and the calls; the plugin answers a whole batch in one call.
 
 ## Licence
 

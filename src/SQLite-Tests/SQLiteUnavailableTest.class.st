@@ -1,5 +1,5 @@
 "
-I test sqlite.st without the `SQLitePlugin`: the test hook `#pluginMissing` hides it, so I run with and without the plugin. Every entry that needs SQLite signals `SQLiteUnavailable` before it touches anything, the looping ones (transactions, `execute:withAll:`, `executeMany:`, cursors, the busy retry, the bounded wait for a connection) at once, within my time limit of 2 seconds; `SQLiteLimits` and `SQLiteValues` work. The protocol test needs the plugin (it pretends another protocol), and so does the test of a connection held by another process.
+I test sqlite.st without the `SQLitePlugin`: the test hook `#pluginMissing` hides it, so I run with and without the plugin. Every entry that needs SQLite signals `SQLiteUnavailable` before it touches anything (images, blobs, backups, sessions and changesets included), the looping ones (transactions, `execute:withAll:`, `executeMany:`, cursors, `backupTo:` and backup steps, the busy retry, the bounded wait for a connection) at once, within my time limit of 2 seconds; `SQLiteLimits`, `SQLiteValues` and `SQLiteConflictPolicy` work. The protocol test needs the plugin (it pretends another protocol), and so does the test of a connection held by another process.
 "
 Class {
 	#name : 'SQLiteUnavailableTest',
@@ -174,4 +174,71 @@ SQLiteUnavailableTest >> testValuesWork [
 	self deny: (SQLiteValues booleanFrom: 'FALSE').
 	self should: [ SQLiteValues dateFrom: '2026-13-03' ] raise: SQLiteArgumentError.
 	self should: [ SQLiteValues booleanFrom: 2 ] raise: SQLiteArgumentError
+]
+
+{ #category : 'tests' }
+SQLiteUnavailableTest >> testConflictPolicyWorks [
+	| policy |
+	policy := SQLiteConflictPolicy default
+		          onData: #replace;
+		          onNotFound: #omit;
+		          tables: #( 't' );
+		          yourself.
+	self assert: policy policyBytes equals: #[ 0 1 0 2 2 2 ].
+	self assert: policy tables equals: #( 't' ).
+	self should: [ policy onConstraint: #replace ] raise: SQLiteArgumentError
+]
+
+{ #category : 'tests' }
+SQLiteUnavailableTest >> testImagesBlobsBackupsAndSessions [
+	| connection other changeset |
+	connection := SQLiteConnection new.
+	other := SQLiteConnection new.
+	self assertUnavailable: [ SQLite deserialize: #[ 1 2 3 ] ].
+	self assertUnavailable: [ SQLite fromBytes: #[ 1 2 3 ] ].
+	self assertUnavailable: [ SQLite fromBytes: #[ 1 2 3 ] readOnly: true ].
+	self assertUnavailable: [ connection serialize ].
+	self assertUnavailable: [ connection serialize: 'temp' ].
+	self assertUnavailable: [ connection deserialize: #[ 1 2 3 ] ].
+	self assertUnavailable: [ connection exportBytes ].
+	"backups loop: they give up at once"
+	self assertUnavailable: [ connection backupTo: other ].
+	self assertUnavailable: [ connection backupTo: other progress: [ :remaining :total | self fail ] ].
+	self assertUnavailable: [ connection backupTo: other schema: 'main' from: 'main' ].
+	self assertUnavailable: [ connection newBackupTo: other ].
+	self assertUnavailable: [ connection newBackupTo: other do: [ :backup | self fail ] ].
+	self assertUnavailable: [ connection blobOn: 't' column: 'b' row: 1 ].
+	self assertUnavailable: [ connection blobOn: 't' column: 'b' row: 1 do: [ :blob | self fail ] ].
+	self assertUnavailable: [ connection newSession ].
+	self assertUnavailable: [ connection newSessionDo: [ :session | self fail ] ].
+	self assertUnavailable: [ connection trackChangesDuring: [ self fail ] ].
+	self assertUnavailable: [ connection apply: #[ 84 ] ].
+	changeset := SQLiteChangeset bytes: #[ 84 1 2 ].
+	self assertUnavailable: [ changeset changes ].
+	self assertUnavailable: [ changeset inverted ].
+	self assertUnavailable: [ changeset , changeset ].
+	self assertUnavailable: [ changeset applyTo: connection ].
+	self deny: changeset isPatchset.
+	self assert: changeset size equals: 3
+]
+
+{ #category : 'tests' }
+SQLiteUnavailableTest >> testBackupOfThePlugin [
+	"A backup made with the plugin, then hidden: its steps and backupTo: give up at once"
+
+	| db other backup |
+	SQLitePrimitives clearTestHooks.
+	self requirePlugin.
+	db := SQLite memory.
+	other := SQLite memory.
+	[
+	db execute: 'CREATE TABLE t(x); INSERT INTO t VALUES (1)'.
+	backup := db newBackupTo: other.
+	SQLitePrimitives testHook: #pluginMissing value: true.
+	self assertUnavailable: [ backup step: 1 ].
+	self assertUnavailable: [ db backupTo: other ] ] ensure: [
+		SQLitePrimitives clearTestHooks.
+		backup ifNotNil: [ backup finish ].
+		db close.
+		other close ]
 ]

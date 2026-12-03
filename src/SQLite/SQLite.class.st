@@ -4,7 +4,8 @@ I am the facade of sqlite.st, on my class side: SQLite 3.54.1, run in C by the `
 - availability: `isAvailable`, `pluginInfo` (a Dictionary of the plugin's information, or nil), `version`, `host` (`#native`, `#node` or `#web`), `persistence` (`#durable`, `#noFsync` on the node VM, `#onImageSave` on the web VM);
 - the plugin: `statistics` (a Dictionary of its counters), `heapLimit` and `heapLimit:` (SQLite's process-wide hard heap limit, at most 1 GiB natively and 64 MiB on WebAssembly), `releaseAll` (closes every connection of the plugin);
 - `defaultLimits` and `defaultLimits:`: the `SQLiteLimits` a new connection copies;
-- connections (`SQLiteConnection`): `memory` (a new in-memory database), `open:` (a file, created when missing: a String path, relative to the image's working directory, or a FileReference; `':memory:'`, `''` and `file:` URIs as they are), `open:options:` (`#readOnly`, `#uri`, `#noFollow`, `#dotfileLocks`), `open:do:` (closed at the end), `openUntrusted:` and `openUntrusted:do:` (read-only, `SQLiteLimits strict`, `PRAGMA cell_size_check` and a `quick_check` before use, for files from elsewhere).
+- connections (`SQLiteConnection`): `memory` (a new in-memory database), `open:` (a file, created when missing: a String path, relative to the image's working directory, or a FileReference; `':memory:'`, `''` and `file:` URIs as they are), `open:options:` (`#readOnly`, `#uri`, `#noFollow`, `#dotfileLocks`), `open:do:` (closed at the end), `openUntrusted:` and `openUntrusted:do:` (read-only, `SQLiteLimits strict`, `PRAGMA cell_size_check` and a `quick_check` before use, for files from elsewhere);
+- database images: `deserialize:` (a new in-memory connection holding a copy of a database image, in SQLite's heap: at most about 30 MiB on WebAssembly), `fromBytes:` and `fromBytes:readOnly:` (the bytes written to a temporary file, in `/tmp` on WebAssembly, and opened; the file is deleted when the connection is closed: the import that scales on WebAssembly).
 
 Quitting the image closes every open connection (I am registered with the SessionManager); saving it without quitting closes nothing.
 
@@ -199,4 +200,71 @@ SQLite class >> version [
 
 	SQLitePrimitives ensureAvailable.
 	^ SQLitePrimitives pluginInfo at: 3
+]
+
+{ #category : 'images' }
+SQLite class >> deleteDatabaseFile: aFileReference [
+	"Delete the database file aFileReference with its journal, WAL and shared-memory files, ignoring the missing ones"
+
+	| file |
+	file := aFileReference asFileReference.
+	{ file } , (#( '-journal' '-wal' '-shm' ) collect: [ :suffix | file parent / (file basename , suffix) ]) do: [ :each |
+		[ each ensureDelete ]
+			on: Error
+			do: [ :error | error return: nil ] ]
+]
+
+{ #category : 'images' }
+SQLite class >> deserialize: aByteArray [
+	"A new in-memory connection holding a copy of the database image aByteArray (in SQLite's heap: at most about 30 MiB on WebAssembly, where fromBytes: scales)"
+
+	^ self deserialize: aByteArray readOnly: false
+]
+
+{ #category : 'images' }
+SQLite class >> deserialize: aByteArray readOnly: aBoolean [
+	"A new in-memory connection holding a copy of the database image aByteArray, read-only when aBoolean is true"
+
+	| connection |
+	SQLitePrimitives ensureAvailable.
+	aByteArray class == ByteArray ifFalse: [ ^ SQLiteArgumentError signal: 'a database image is a ByteArray' value: aByteArray ].
+	connection := self memory.
+	[ connection deserialize: aByteArray readOnly: aBoolean ] ifCurtailed: [ connection close ].
+	^ connection
+]
+
+{ #category : 'images' }
+SQLite class >> fromBytes: aByteArray [
+	"A new read-write connection on a temporary file holding the database image aByteArray, deleted when the connection is closed: the import that scales on WebAssembly (only the page cache is in SQLite's heap)"
+
+	^ self fromBytes: aByteArray readOnly: false
+]
+
+{ #category : 'images' }
+SQLite class >> fromBytes: aByteArray readOnly: aBoolean [
+	"A new connection on a temporary file holding the database image aByteArray (read-only when aBoolean is true), deleted when the connection is closed (not when it is collected without a close, nor at a restart of the image)"
+
+	| file connection |
+	SQLitePrimitives ensureAvailable.
+	aByteArray class == ByteArray ifFalse: [ ^ SQLiteArgumentError signal: 'a database image is a ByteArray' value: aByteArray ].
+	(aBoolean == true or: [ aBoolean == false ]) ifFalse: [ ^ SQLiteArgumentError signal: 'readOnly: takes a Boolean' value: aBoolean ].
+	file := self temporaryDatabaseFile.
+	[
+	file binaryWriteStreamDo: [ :stream | stream nextPutAll: aByteArray ].
+	connection := self open: file options: (aBoolean
+			               ifTrue: [ #( #readOnly ) ]
+			               ifFalse: [ #(  ) ]) ] ifCurtailed: [ self deleteDatabaseFile: file ].
+	connection deleteOnClose: file.
+	^ connection
+]
+
+{ #category : 'images' }
+SQLite class >> temporaryDatabaseFile [
+	"A new name for a temporary database file: in the temporary directory of the image natively, in /tmp on WebAssembly (in memory on the web VM)"
+
+	| name |
+	name := FileReference newTempFilePrefix: 'sqlite-st-' suffix: '.db'.
+	SQLitePrimitives platform = 'emscripten' ifFalse: [ ^ name ].
+	'/tmp' asFileReference ensureCreateDirectory.
+	^ '/tmp' asFileReference / name basename
 ]

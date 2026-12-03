@@ -8,9 +8,16 @@ I am a connection to an SQLite database: a file, or memory (`SQLite open:`, `SQL
 - transactions: `transaction:` (BEGIN, COMMIT at the end, ROLLBACK on an error or a non-local return; nested ones are savepoints), `immediateTransaction:` (BEGIN IMMEDIATE: the form for a read-modify-write, since two deferred transactions that both read and then write deadlock), `exclusiveTransaction:`;
 - limits: `limits`, `limits:`, `limitAt:`, `limitAt:put:`, `timeout:`, `timeSlice:`, `busyTimeout`, `busyTimeout:`; switches: `foreignKeys:`, `allowAttach:`, `defensive:`, `trustedSchema:`, `floatDigits:`; values: `bindConverter:forClass:`;
 - schema: `tableNames`, `columnNamesOf:`;
+- images: `serialize`, `serialize:` (a ByteArray of a schema), `deserialize:`, `deserialize:readOnly:` (replace `main` by a database image), `exportBytes` (a ByteArray of `main` through a backup into a temporary file: the export that scales on WebAssembly), `backupTo:`, `backupTo:progress:`, `backupTo:schema:from:` (a whole backup into another connection, holding both connections), `newBackupTo:`, `newBackupTo:do:` (a `SQLiteBackup` stepped by the caller);
+- blobs: `blobOn:column:row:`, `blobOn:column:row:writable:`, `blobOn:column:row:do:`, `blobOn:column:row:writable:do:` (a `SQLiteBlob`, SQLite's incremental I/O on one value);
+- sessions: `newSession`, `newSessionOn:`, `newSessionDo:` (a `SQLiteSession` recording changes), `trackChangesDuring:` (the `SQLiteChangeset` of what a block did), `apply:`, `apply:policy:` (apply a changeset with a `SQLiteConflictPolicy`);
 - lifecycle: `close`, `isOpen`, `reopen`, `critical:`.
 
 Every value is bound by its class: nil, Booleans (1 and 0), Integers (64 bits), Floats (not NaN), Strings and Symbols (UTF-8 TEXT), ByteArrays (BLOB), `SQLiteUtf8` (TEXT), Dates, Times and DateAndTimes (ISO-8601 text, `SQLiteValues`), and objects of a class I have a converter for; anything else signals `SQLiteArgumentError` before the statement runs.
+
+## Backups
+
+`backupTo:` holds my Mutex and the destination's for the whole copy, taken in the order of our handles, and steps 100 pages at a time with a yield between steps: the image's other processes that use either connection wait (at most `busyTimeout`) for the end, and never find the destination refused (the plugin refuses every statement on the destination of a live backup: `SQLiteMisuse`, status `-7`, which a `SQLiteBackup` stepped by hand shows). A busy step is retried until `busyTimeout`.
 
 ## Hardening
 
@@ -49,7 +56,8 @@ Class {
 		'cache',
 		'converters',
 		'children',
-		'closeReason'
+		'closeReason',
+		'temporaryFile'
 	],
 	#category : 'SQLite-Core',
 	#package : 'SQLite',
@@ -150,7 +158,7 @@ SQLiteConnection >> busyTimeout: aDurationOrInteger [
 SQLiteConnection >> changes [
 	"The rows changed by the last INSERT, UPDATE or DELETE"
 
-	^ self info at: #changes
+	^ self infoAt: 1
 ]
 
 { #category : 'private' }
@@ -187,11 +195,12 @@ SQLiteConnection >> checkUsable [
 
 { #category : 'lifecycle' }
 SQLiteConnection >> close [
-	"Close me now, with my statements (and every other child) in the plugin; closing twice does nothing"
+	"Close me now, with my statements, blobs, backups and sessions in the plugin (and delete my file when SQLite fromBytes: made it); closing twice does nothing"
 
-	handle ifNil: [ ^ self ].
-	self critical: [ self closeHandle ].
-	SQLiteRegistry remove: self
+	handle ifNotNil: [
+		self critical: [ self closeHandle ].
+		SQLiteRegistry remove: self ].
+	self deleteTemporaryFile
 ]
 
 { #category : 'private' }
@@ -424,7 +433,7 @@ SQLiteConnection >> insert: sql with: values [
 SQLiteConnection >> isInTransaction [
 	"Whether a transaction is open (SQLite is not in autocommit)"
 
-	^ (self info at: #autocommit) not
+	^ (self infoAt: 4) not
 ]
 
 { #category : 'testing' }
@@ -436,7 +445,7 @@ SQLiteConnection >> isOpen [
 SQLiteConnection >> lastInsertRowId [
 	"The rowid of the last row inserted by this connection"
 
-	^ self info at: #lastInsertRowId
+	^ self infoAt: 3
 ]
 
 { #category : 'limits' }
@@ -875,7 +884,7 @@ SQLiteConnection >> timeout: aDurationOrNil [
 SQLiteConnection >> totalChanges [
 	"The rows changed by every INSERT, UPDATE and DELETE since I was opened"
 
-	^ self info at: #totalChanges
+	^ self infoAt: 2
 ]
 
 { #category : 'transactions' }
@@ -968,4 +977,314 @@ SQLiteConnection >> withStatement: sql do: aBlock [
 		  self checkTransaction.
 		  statement := cache checkOut: sql.
 		  [ aBlock value: statement ] ensure: [ cache checkIn: statement ] ]
+]
+
+{ #category : 'sessions' }
+SQLiteConnection >> apply: aChangeset [
+	"Apply aChangeset (a SQLiteChangeset, or the ByteArray of one) to my database, aborting at the first conflict (SQLiteConflictPolicy default): nothing is applied then.  Answer the conflicts seen"
+
+	^ self apply: aChangeset policy: SQLiteConflictPolicy default
+]
+
+{ #category : 'sessions' }
+SQLiteConnection >> apply: aChangeset policy: aPolicy [
+	"Apply aChangeset (a SQLiteChangeset, or the ByteArray of one) with the conflict policy aPolicy, in C: no Smalltalk runs inside the apply, and my timeout bounds it (a cut apply leaves nothing).  aPolicy logs the conflicts (its log).  Answer the number of conflicts seen; a policy that aborts signals a SQLiteError with the code 4 (ABORT), and nothing is applied"
+
+	| bytes |
+	bytes := (aChangeset isKindOf: SQLiteChangeset)
+		         ifTrue: [ aChangeset bytes ]
+		         ifFalse: [ aChangeset ].
+	bytes class == ByteArray ifFalse: [ ^ SQLiteArgumentError signal: 'a changeset is a SQLiteChangeset or a ByteArray' value: aChangeset ].
+	(aPolicy isKindOf: SQLiteConflictPolicy) ifFalse: [ ^ SQLiteArgumentError signal: 'a conflict policy is a SQLiteConflictPolicy' value: aPolicy ].
+	^ self critical: [
+		  | answer header start error |
+		  self checkUsable.
+		  self checkTransaction.
+		  [
+		  | log words |
+		  log := Array new: aPolicy logSize.
+		  header := WordArray new: 6.
+		  words := WordArray new: 8.
+		  limits timeout ifNotNil: [ :ms | words at: 3 put: ms ].
+		  answer := SQLitePrimitives
+			            primChangesetApply: handle
+			            changeset: bytes
+			            tables: aPolicy tableNames
+			            policy: aPolicy policyBytes
+			            flags: aPolicy flagsWord
+			            limits: words
+			            log: log
+			            header: header.
+		  answer sqliteFailed ifTrue: [ ^ answer signal ].
+		  aPolicy noteLog: log header: header.
+		  (answer > 0 and: [ ((answer bitAnd: 255) = 5 or: [ (answer bitAnd: 255) = 6 ]) and: [ (header at: 5) = 1 ] ]) and: [
+			  self waitBusySince: (start ifNil: [ start := Time millisecondClockValue ]) ] ] whileTrue.
+		  answer = 0 ifTrue: [ ^ header at: 1 ].
+		  error := answer = -1
+			           ifTrue: [
+				           SQLiteTimeout new
+					           setCode: -1 extendedCode: -1;
+					           elapsed: (Duration milliSeconds: (header at: 3) // 1000);
+					           yourself ]
+			           ifFalse: [ self errorOfAnswer: answer ].
+		  ((error isKindOf: SQLiteBusy) and: [ (header at: 5) = 0 ]) ifTrue: [ error mustRollback: true ].
+		  error transactionRolledBack: ((header at: 5) = 0 and: [ (header at: 6) = 1 ]).
+		  self signal: error ]
+]
+
+{ #category : 'images' }
+SQLiteConnection >> backupTo: aConnection [
+	"Copy my main database into the main database of aConnection (replacing it), holding both connections for the whole copy; answer aConnection"
+
+	^ self backupTo: aConnection schema: 'main' from: 'main' progress: nil
+]
+
+{ #category : 'images' }
+SQLiteConnection >> backupTo: aConnection progress: aBlock [
+	"backupTo: aConnection, evaluating aBlock with the pages remaining and the page count after each step of 100 pages"
+
+	^ self backupTo: aConnection schema: 'main' from: 'main' progress: aBlock
+]
+
+{ #category : 'images' }
+SQLiteConnection >> backupTo: aConnection schema: destinationSchema from: sourceSchema [
+	"Copy my schema sourceSchema into the schema destinationSchema of aConnection; answer aConnection"
+
+	^ self backupTo: aConnection schema: destinationSchema from: sourceSchema progress: nil
+]
+
+{ #category : 'images' }
+SQLiteConnection >> backupTo: aConnection schema: destinationSchema from: sourceSchema progress: aBlockOrNil [
+	"Copy my schema sourceSchema into the schema destinationSchema of aConnection, 100 pages a step with a yield between steps; busy steps are retried until busyTimeout.  Both connections' Mutexes are held for the whole backup (taken in the order of the handles), so the other processes of the image that use either connection wait for its end instead of finding the destination refused.  aBlockOrNil gets the pages remaining and the page count after each step.  Answer aConnection"
+
+	^ self with: aConnection critical: [
+		  | backup |
+		  backup := SQLiteBackup from: self schema: sourceSchema to: aConnection schema: destinationSchema.
+		  [
+		  [ backup basicStep: 100 ] whileFalse: [
+			  aBlockOrNil ifNotNil: [ aBlockOrNil value: backup remaining value: backup pageCount ].
+			  Processor yield ].
+		  aBlockOrNil ifNotNil: [ aBlockOrNil value: backup remaining value: backup pageCount ] ] ensure: [ backup finish ].
+		  aConnection ]
+]
+
+{ #category : 'blobs' }
+SQLiteConnection >> blobOn: aTable column: aColumn row: rowid [
+	"A read-only SQLiteBlob on the value of the column aColumn of the row rowid of the table aTable (of main)"
+
+	^ self blobOn: aTable column: aColumn row: rowid writable: false
+]
+
+{ #category : 'blobs' }
+SQLiteConnection >> blobOn: aTable column: aColumn row: rowid do: aBlock [
+	"Evaluate aBlock with a read-only SQLiteBlob, closed at the end"
+
+	^ self blobOn: aTable column: aColumn row: rowid writable: false do: aBlock
+]
+
+{ #category : 'blobs' }
+SQLiteConnection >> blobOn: aTable column: aColumn row: rowid writable: aBoolean [
+	"A SQLiteBlob on the value of the column aColumn of the row rowid of the table aTable (of main), for reading and writing when aBoolean is true; the caller closes it (or its finalizer does)"
+
+	^ self critical: [
+		  self checkUsable.
+		  self checkTransaction.
+		  SQLiteBlob
+			  connection: self
+			  schema: 'main'
+			  table: aTable
+			  column: aColumn
+			  row: rowid
+			  writable: aBoolean ]
+]
+
+{ #category : 'blobs' }
+SQLiteConnection >> blobOn: aTable column: aColumn row: rowid writable: aBoolean do: aBlock [
+	"Evaluate aBlock with a SQLiteBlob, closed at the end"
+
+	| blob |
+	blob := self blobOn: aTable column: aColumn row: rowid writable: aBoolean.
+	^ [ aBlock value: blob ] ensure: [ blob close ]
+]
+
+{ #category : 'private' }
+SQLiteConnection >> deleteOnClose: aFileReference [
+	"Delete the database file aFileReference (and its journal) when I am closed (SQLite fromBytes:)"
+
+	temporaryFile := aFileReference
+]
+
+{ #category : 'private' }
+SQLiteConnection >> deleteTemporaryFile [
+	"Delete the file that SQLite fromBytes: made for me, with its journal, WAL and shared-memory files"
+
+	| file |
+	file := temporaryFile ifNil: [ ^ self ].
+	temporaryFile := nil.
+	SQLite deleteDatabaseFile: file
+]
+
+{ #category : 'images' }
+SQLiteConnection >> deserialize: aByteArray [
+	"Replace my main database by a copy of the database image aByteArray, in memory (in SQLite's heap, so at most about 30 MiB on WebAssembly); my file is no longer used"
+
+	^ self deserialize: aByteArray readOnly: false
+]
+
+{ #category : 'images' }
+SQLiteConnection >> deserialize: aByteArray readOnly: aBoolean [
+	"Replace my main database by a copy of the database image aByteArray in memory, read-only when aBoolean is true.  A corrupt image is taken: its first query signals SQLiteCorrupt"
+
+	aByteArray class == ByteArray ifFalse: [ ^ SQLiteArgumentError signal: 'a database image is a ByteArray' value: aByteArray ].
+	(aBoolean == true or: [ aBoolean == false ]) ifFalse: [ ^ SQLiteArgumentError signal: 'readOnly: takes a Boolean' value: aBoolean ].
+	^ self critical: [
+		  | answer |
+		  self checkUsable.
+		  self checkTransaction.
+		  answer := SQLitePrimitives primDeserialize: handle schema: 'main' from: aByteArray readOnly: aBoolean.
+		  answer sqliteFailed ifTrue: [ ^ answer signal ].
+		  answer = 0 ifFalse: [ ^ self signal: (self errorOfAnswer: answer) ].
+		  self ]
+]
+
+{ #category : 'private' }
+SQLiteConnection >> errorOfAnswer: anInteger [
+	"Inside critical: the error of an answer of the plugin that is not a success: a status (negative) or SQLite's code, with my message"
+
+	^ anInteger < 0
+		  ifTrue: [ SQLiteError forStatus: anInteger ]
+		  ifFalse: [ self errorForCode: anInteger sql: nil ]
+]
+
+{ #category : 'images' }
+SQLiteConnection >> exportBytes [
+	"A ByteArray of my main database, made by a backup into a temporary file that is read and deleted: the export that scales on WebAssembly (serialize needs SQLite's heap twice there)"
+
+	| file copy |
+	SQLitePrimitives ensureAvailable.
+	self checkUsable.
+	file := SQLite temporaryDatabaseFile.
+	^ [
+	  copy := SQLiteConnection open: file options: #(  ) limits: limits.
+	  [ self backupTo: copy ] ensure: [ copy close ].
+	  file binaryReadStreamDo: [ :stream | stream upToEnd ] ] ensure: [ SQLite deleteDatabaseFile: file ]
+]
+
+{ #category : 'images' }
+SQLiteConnection >> newBackupTo: aConnection [
+	"A SQLiteBackup of my main database into the main database of aConnection, which the caller steps (step:) and finishes.  Until it is finished, the plugin refuses every statement on aConnection (SQLiteMisuse, status -7)"
+
+	^ self newBackupTo: aConnection schema: 'main' from: 'main'
+]
+
+{ #category : 'images' }
+SQLiteConnection >> newBackupTo: aConnection do: aBlock [
+	"Evaluate aBlock with newBackupTo: aConnection, finished at the end"
+
+	| backup |
+	backup := self newBackupTo: aConnection.
+	^ [ aBlock value: backup ] ensure: [ backup finish ]
+]
+
+{ #category : 'images' }
+SQLiteConnection >> newBackupTo: aConnection schema: destinationSchema from: sourceSchema [
+	"A SQLiteBackup of my schema sourceSchema into the schema destinationSchema of aConnection"
+
+	^ self with: aConnection critical: [ SQLiteBackup from: self schema: sourceSchema to: aConnection schema: destinationSchema ]
+]
+
+{ #category : 'sessions' }
+SQLiteConnection >> newSession [
+	"A SQLiteSession recording the changes of the tables of main that it is attached to"
+
+	^ self newSessionOn: 'main'
+]
+
+{ #category : 'sessions' }
+SQLiteConnection >> newSessionDo: aBlock [
+	"Evaluate aBlock with a new SQLiteSession on main, closed at the end"
+
+	| session |
+	session := self newSession.
+	^ [ aBlock value: session ] ensure: [ session close ]
+]
+
+{ #category : 'sessions' }
+SQLiteConnection >> newSessionOn: aSchema [
+	"A SQLiteSession recording the changes of the tables of the schema aSchema that it is attached to; the caller closes it (or its finalizer does)"
+
+	^ self critical: [
+		  self checkUsable.
+		  self checkTransaction.
+		  SQLiteSession connection: self schema: aSchema ]
+]
+
+{ #category : 'images' }
+SQLiteConnection >> serialize [
+	"A ByteArray with the database image of main (the bytes its file would hold)"
+
+	^ self serialize: 'main'
+]
+
+{ #category : 'images' }
+SQLiteConnection >> serialize: aSchema [
+	"A ByteArray with the database image of the schema aSchema ('main', 'temp' or an attached one).  On WebAssembly the copy needs SQLite's heap twice: exportBytes scales"
+
+	aSchema isString ifFalse: [ ^ SQLiteArgumentError signal: 'a schema name is a String' value: aSchema ].
+	^ self critical: [
+		  | answer |
+		  self checkUsable.
+		  self checkTransaction.
+		  answer := SQLitePrimitives primSerialize: handle schema: aSchema.
+		  answer sqliteFailed ifTrue: [ ^ answer signal ].
+		  answer class == ByteArray ifFalse: [ ^ self signal: (self errorOfAnswer: answer) ].
+		  answer ]
+]
+
+{ #category : 'sessions' }
+SQLiteConnection >> trackChangesDuring: aBlock [
+	"Evaluate aBlock with a session attached to every table of main; answer the SQLiteChangeset of what it changed"
+
+	^ self newSessionDo: [ :session |
+		  session attachAll.
+		  aBlock cull: self.
+		  session changeset ]
+]
+
+{ #category : 'private' }
+SQLiteConnection >> with: aConnection critical: aBlock [
+	"Evaluate aBlock holding my Mutex and the one of aConnection (a distinct open connection), taken in the order of our handles, so that two processes taking the same two never deadlock"
+
+	| first second |
+	SQLitePrimitives ensureAvailable.
+	(aConnection isKindOf: SQLiteConnection) ifFalse: [ ^ SQLiteArgumentError signal: 'not a SQLiteConnection' value: aConnection ].
+	aConnection == self ifTrue: [ ^ SQLiteArgumentError signal: 'a backup needs two connections' value: aConnection ].
+	self checkUsable.
+	aConnection checkUsable.
+	handle < aConnection handle
+		ifTrue: [
+			first := self.
+			second := aConnection ]
+		ifFalse: [
+			first := aConnection.
+			second := self ].
+	^ first critical: [
+		  second critical: [
+			  self checkUsable.
+			  aConnection checkUsable.
+			  self checkTransaction.
+			  aConnection checkTransaction.
+			  aBlock value ] ]
+]
+
+{ #category : 'private' }
+SQLiteConnection >> infoAt: anIndex [
+	"The slot anIndex of primConnectionInfo: (see info), without building the Dictionary of info"
+
+	^ self critical: [
+		  | answer |
+		  self checkUsable.
+		  answer := SQLitePrimitives primConnectionInfo: handle.
+		  answer sqliteFailed ifTrue: [ ^ answer signal ].
+		  answer at: anIndex ]
 ]

@@ -1,5 +1,5 @@
 "
-I test the processes of one image on one connection: two processes reading two cursors in turns, each getting its own complete rows; a `transaction:` of one process holding off the statements of another until it ends; a process suspended inside `transaction:` making the connection's use from another process signal `SQLiteBusy` (`#inUse`) within `busyTimeout`; a second cursor on a statement refused, and two cursors of `query:` on equal SQL using two statements.
+I test the processes of one image on one connection: two processes reading two cursors in turns, each getting its own complete rows; a `transaction:` of one process holding off the statements of another until it ends; a process suspended inside `transaction:` making the connection's use from another process signal `SQLiteBusy` (`#inUse`) within `busyTimeout`; a second cursor on a statement refused, and two cursors of `query:` on equal SQL using two statements; `backupTo:` holding the destination, so that another process's statement on it waits for the end of the backup instead of finding it refused.
 
 Every wait is bounded, and the processes I fork end in `ensure:` blocks or are terminated.
 "
@@ -105,4 +105,24 @@ SQLiteConcurrencyTest >> testTwoCursorsTwoStatements [
 	statement cursor.
 	self should: [ statement cursor ] raise: SQLiteMisuse.
 	statement release
+]
+
+{ #category : 'tests' }
+SQLiteConcurrencyTest >> testBackupMakesTheDestinationWait [
+	"backupTo: holds both connections: another process's statement on the destination waits for the end of the backup, and never finds the destination refused (-7)"
+
+	| source answer done |
+	source := self memory.
+	source execute: 'CREATE TABLE b(x BLOB)'.
+	source execute: 'WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3000) INSERT INTO b SELECT randomblob(1000) FROM c'.
+	done := Semaphore new.
+	source backupTo: db progress: [ :remaining :total |
+		answer ifNil: [
+			answer := #waiting.
+			[
+			[ answer := [ db valueOf: 'SELECT count(*) FROM b' ] on: SQLiteError do: [ :error | error ] ] ensure: [ done signal ] ] fork ] ].
+	self wait: done.
+	self assert: answer equals: 3000.
+	"the other process could not run its statement before the backup ended: the table b came with the backup"
+	self assert: (db tableNames includes: 't') not
 ]
