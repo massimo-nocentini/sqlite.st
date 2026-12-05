@@ -63,6 +63,8 @@ SQLite ends a `--` comment at a line feed only: SQL written in a method whose so
 
 A cursor reads a batch of rows per call of the plugin; a `SQLiteRow` answers `at:` an index or a column name (exactly, then in any case), `first`, `values`, `asDictionary`, and typed accessors (`integerAt:`, `floatAt:`, `stringAt:`, `utf8At:`, `booleanAt:`, `dateAt:`, `timeAt:`, `dateAndTimeAt:`, `isNullAt:`). The inspector shows a row's columns in a tab of its own.
 
+A failure after rows of a batch (a timeout, invalid UTF-8 in `#strict`, a SQLite error at a row) loses no row: the cursor delivers every row before it, then signals the failure at the next pull (`next`, `atEnd`, `do:` ...) and closes. A failure at the first row of a batch is signalled at once; `rowsOf:`, `execute:` and a write that answers rows (`RETURNING`, read whole at the first pull) signal it as before.
+
 Reading, the storage class decides: NULL is nil, INTEGER an Integer, REAL a Float, TEXT a ByteString (every character up to U+00FF) or a WideString, BLOB a ByteArray. Binding: nil, Booleans (1 and 0), Integers of 64 bits, Floats (not NaN), Strings and Symbols, ByteArrays (BLOB), `aByteArray sqliteUtf8` (TEXT as it is), and `Date`, `Time`, `DateAndTime` as ISO-8601 text (`SQLiteValues`; a `DateAndTime` in UTC). Anything else signals `SQLiteArgumentError` unless the connection has a converter for its class: `db bindConverter: [ :fraction | fraction asFloat ] forClass: Fraction`. Invalid UTF-8 in TEXT reads as U+FFFD per byte, or signals `SQLiteTextError` in the text mode `#strict`, or comes as bytes in `#utf8`.
 
 ## Backups and database images
@@ -163,7 +165,7 @@ The plugin is built into the WebAssembly VMs. On the node VM files are the host'
 
 ## Tests
 
-`SQLite-Tests`: 191 tests in 19 classes (open, values, statements, cursors, transactions, timeouts, busy databases, processes, the lifecycle, persistence, backups, blobs, images, sessions and changesets, the extensions, a checklist of the behaviours Pharo-SQLite3's tests check, the contract of the 34 primitives, the packages themselves, and the unavailable plugin). With the plugin all 191 pass on Pharo 12, 13, 14 and 15 (about 7 s); without it 18 pass and 173 skip themselves ("SQLitePlugin not available"). Every statement of the tests has a timeout, every wait is bounded. In pharo-vm, `plugins/SQLitePlugin/tests/run-st-tests.sh <vm-dir> <image>` loads the packages and runs them (`SQLITE_EXPECT_PLUGIN=no` for a VM without the plugin).
+`SQLite-Tests`: 206 tests in 20 classes (open, values, statements, cursors, the failures after rows of a cursor, transactions, timeouts, busy databases, processes, the lifecycle, persistence, backups, blobs, images, sessions and changesets, the extensions, a checklist of the behaviours Pharo-SQLite3's tests check, the contract of the 34 primitives, the packages themselves, and the unavailable plugin). With the plugin all 206 pass on Pharo 12, 13, 14 and 15 (about 9 s); without it 18 pass and 188 skip themselves ("SQLitePlugin not available"). Every statement of the tests has a timeout, every wait is bounded. In pharo-vm, `plugins/SQLitePlugin/tests/run-st-tests.sh <vm-dir> <image>` loads the packages and runs them (`SQLITE_EXPECT_PLUGIN=no` for a VM without the plugin).
 
 ## Benchmarks
 

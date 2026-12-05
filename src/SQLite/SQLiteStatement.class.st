@@ -233,13 +233,14 @@ SQLiteStatement >> declaredTypes [
 
 { #category : 'private' }
 SQLiteStatement >> drainRows [
-	"Inside critical: every row to the end, in memory"
+	"Inside critical: every row to the end, in memory; a failure is signalled before any row is delivered"
 
 	| rows execution result |
 	rows := OrderedCollection new.
 	execution := 0.
 	[
 	result := self fetch: 4096 execution: execution collect: true.
+	result size > 3 ifTrue: [ ^ (result at: 4) signal ].
 	rows addAll: (result at: 2).
 	execution := (result at: 3) at: 9.
 	(result at: 1) = 101 ] whileFalse.
@@ -261,6 +262,44 @@ SQLiteStatement >> elapsed [
 	"The time my current execution has spent in SQLite"
 
 	^ Duration milliSeconds: elapsedUs // 1000
+]
+
+{ #category : 'private' }
+SQLiteStatement >> errorForAnswer: answer header: header [
+	"Inside critical: the error of a fetch's failed answer (the plugin reset me, unless busy), not signalled; my state is the one after the failure"
+
+	| error spent |
+	spent := Duration milliSeconds: elapsedUs // 1000.
+	isRunning := self isBusy: answer.
+	isRunning ifFalse: [ elapsedUs := 0 ].
+	error := (self isBusy: answer)
+		         ifTrue: [
+			         (connection errorForCode: answer sql: sql)
+				         mustRollback: (self mustRollback: answer header: header);
+				         yourself ]
+		         ifFalse: [
+			         answer = -1
+				         ifTrue: [
+					         SQLiteTimeout new
+						         setCode: -1 extendedCode: -1;
+						         elapsed: spent;
+						         yourself ]
+				         ifFalse: [
+					         answer = -5
+						         ifTrue: [
+							         SQLiteTextError new
+								         setCode: -5 extendedCode: -5;
+								         column: (header at: 7);
+								         messageText: 'invalid UTF-8 in the column ' , (header at: 7) printString;
+								         yourself ]
+						         ifFalse: [
+							         answer < 0
+								         ifTrue: [ SQLiteError forStatus: answer ]
+								         ifFalse: [ connection errorForCode: answer sql: sql ] ] ] ].
+	error
+		sql: sql;
+		transactionRolledBack: ((header at: 5) = 0 and: [ (header at: 6) = 1 ]).
+	^ error
 ]
 
 { #category : 'running' }
@@ -313,9 +352,9 @@ SQLiteStatement >> expandedSql [
 
 { #category : 'private' }
 SQLiteStatement >> fetch: maxRows execution: startExecution collect: aBoolean [
-	"Inside critical: one call of the plugin (again after a change of the columns, and while a busy retry can succeed). Answer { the answer (100 row, 101 done, -2 more after a GC). the rows (an OrderedCollection, or nil when not collected). the header }; signal every other answer"
+	"Inside critical: one call of the plugin (again after a change of the columns before any row, and while a busy retry can succeed). Answer { the answer (100 row, 101 done, -2 more after a GC, -8 the columns changed after rows: the changed row comes at the next call). the rows (an OrderedCollection, or nil when not collected). the header }. A failure after rows (collected): { the answer. the rows. the header. the error }, the error not signalled yet (my connection noted it): the caller delivers the rows, then signals it. Signal every other answer"
 
-	| rows answer header start |
+	| rows answer header start error |
 	rows := aBoolean ifTrue: [ OrderedCollection new ].
 	[
 	| words values |
@@ -335,10 +374,10 @@ SQLiteStatement >> fetch: maxRows execution: startExecution collect: aBoolean [
 	answer = -8
 		ifTrue: [
 			self readInfo.
-			true ]
+			rows isNil or: [ rows isEmpty ] ]
 		ifFalse: [ (self isRetriedBusy: answer) and: [ (self mustRollback: answer header: header) not and: [ connection waitBusySince: (start ifNil: [ start := Time millisecondClockValue ]) ] ] ] ]
 		whileTrue.
-	(answer = 100 or: [ answer = -2 ]) ifTrue: [
+	(answer = 100 or: [ answer = -2 or: [ answer = -8 ] ]) ifTrue: [
 		isRunning := true.
 		^ {
 			  answer.
@@ -350,7 +389,14 @@ SQLiteStatement >> fetch: maxRows execution: startExecution collect: aBoolean [
 			  answer.
 			  rows.
 			  header } ].
-	^ self signalAnswer: answer header: header
+	(rows isNil or: [ rows isEmpty ]) ifTrue: [ ^ self signalAnswer: answer header: header ].
+	error := self errorForAnswer: answer header: header.
+	connection noteError: error.
+	^ {
+		  answer.
+		  rows.
+		  header.
+		  error }
 ]
 
 { #category : 'initialization' }
@@ -672,40 +718,9 @@ SQLiteStatement >> setConnection: aConnection handle: anInteger sql: aString tex
 
 { #category : 'private' }
 SQLiteStatement >> signalAnswer: answer header: header [
-	"Inside critical: signal the error of a fetch's answer (the plugin reset me, unless busy)"
+	"Inside critical: signal the error of a fetch's failed answer (the plugin reset me, unless busy)"
 
-	| error spent |
-	spent := Duration milliSeconds: elapsedUs // 1000.
-	isRunning := self isBusy: answer.
-	isRunning ifFalse: [ elapsedUs := 0 ].
-	error := (self isBusy: answer)
-		         ifTrue: [
-			         (connection errorForCode: answer sql: sql)
-				         mustRollback: (self mustRollback: answer header: header);
-				         yourself ]
-		         ifFalse: [
-			         answer = -1
-				         ifTrue: [
-					         SQLiteTimeout new
-						         setCode: -1 extendedCode: -1;
-						         elapsed: spent;
-						         yourself ]
-				         ifFalse: [
-					         answer = -5
-						         ifTrue: [
-							         SQLiteTextError new
-								         setCode: -5 extendedCode: -5;
-								         column: (header at: 7);
-								         messageText: 'invalid UTF-8 in the column ' , (header at: 7) printString;
-								         yourself ]
-						         ifFalse: [
-							         answer < 0
-								         ifTrue: [ SQLiteError forStatus: answer ]
-								         ifFalse: [ connection errorForCode: answer sql: sql ] ] ] ].
-	error
-		sql: sql;
-		transactionRolledBack: ((header at: 5) = 0 and: [ (header at: 6) = 1 ]).
-	^ connection signal: error
+	^ connection signal: (self errorForAnswer: answer header: header)
 ]
 
 { #category : 'info' }

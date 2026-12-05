@@ -5,6 +5,8 @@ I read the rows of a statement, a batch at a time: each batch is one call of the
 
 At the end of the rows, or at `close`, my statement goes back to the connection's cache (or is reset, or released, when I own it). A cursor left open keeps its statement in the middle of its rows, and so the connection's read transaction: another connection's COMMIT is then busy until I am closed or collected.
 
+A failure that comes after rows of a batch (a timeout, invalid UTF-8 in `#strict`, a statement reset under me, a SQLite error such as an integer overflow at a row) does not lose them: I deliver every row before it, then signal the failure at the next pull (`next`, `atEnd`, `do:`...) and close myself, my statement going back as at the end; `rowCount` counts the rows delivered. A failure before any row of a batch is signalled at once, as is the failure of a write that answers rows (`RETURNING`), which reads all its rows at the first pull.
+
 The time slice lets the image run between batches; the statement's timeout (none by default) cuts it inside SQLite (`SQLiteTimeout`). A statement reset or bound again under me (from another process) makes my next batch signal `SQLiteMisuse`; SQLite preparing the statement again with other columns gives the later rows the new ones. In the text mode `#strict` invalid UTF-8 ends me with `SQLiteTextError`.
 "
 Class {
@@ -22,7 +24,8 @@ Class {
 		'execution',
 		'started',
 		'sliced',
-		'columns'
+		'columns',
+		'failure'
 	],
 	#category : 'SQLite-Core',
 	#package : 'SQLite',
@@ -55,6 +58,7 @@ SQLiteCursor >> close [
 	atEnd := true.
 	rows := #(  ).
 	position := 0.
+	failure := nil.
 	self giveBackStatement
 ]
 
@@ -95,9 +99,12 @@ SQLiteCursor >> do: aBlock [
 
 { #category : 'private' }
 SQLiteCursor >> fetchBatch [
-	"The next batch of rows (inside my connection's Mutex for this batch only); yield after one the time slice ended"
+	"The next batch of rows (inside my connection's Mutex for this batch only); yield after one the time slice ended. The failure that came after the rows of the last batch is signalled here, after I closed"
 
 	closed ifTrue: [ ^ SQLiteClosed signalReason: #closed ].
+	failure ifNotNil: [ :error |
+		self close.
+		^ error signal ].
 	sliced := false.
 	[
 	connection critical: [
@@ -127,6 +134,7 @@ SQLiteCursor >> fetchFromPlugin [
 	rows := (result at: 2) asArray.
 	position := 0.
 	(result at: 1) = 101 ifTrue: [ atEnd := true ].
+	result size > 3 ifTrue: [ failure := result at: 4 ].
 	sliced := (((result at: 3) at: 2) bitAnd: 1) = 1.
 	^ result
 ]
@@ -166,6 +174,7 @@ SQLiteCursor >> markClosed [
 
 	closed := true.
 	atEnd := true.
+	failure := nil.
 	statement := nil
 ]
 
