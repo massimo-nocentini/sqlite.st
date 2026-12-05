@@ -16,8 +16,15 @@ Class {
 SQLiteCursorErrorTest >> overflowAt: k [
 	"A query of 5000 rows { x. x } whose row k fails with an integer overflow (SQLITE_ERROR)"
 
-	^ 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000) SELECT x, CASE WHEN x = ' , k printString
-	  , ' THEN abs(-9223372036854775807 - 1) ELSE x END FROM c'
+	^ self overflowAt: k rows: 5000
+]
+
+{ #category : 'helpers' }
+SQLiteCursorErrorTest >> overflowAt: k rows: n [
+	"A query of n rows { x. x } whose row k fails with an integer overflow (SQLITE_ERROR)"
+
+	^ 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ' , n printString , ') SELECT x, CASE WHEN x = '
+	  , k printString , ' THEN abs(-9223372036854775807 - 1) ELSE x END FROM c'
 ]
 
 { #category : 'running' }
@@ -78,28 +85,44 @@ SQLiteCursorErrorTest >> testNextSignalsAfterTheLastRow [
 
 { #category : 'tests' }
 SQLiteCursorErrorTest >> testRowsBeforeAFailureAtEveryBatchSize [
-	"The error is at row 1000: the 999 rows before it are delivered, in order, at every batch size, then the error; the statement goes back to the cache"
+	"The error is at row k: the k - 1 rows before it are delivered, in order, then the error (code 1); the cursor is closed with rowCount k - 1 and its statement goes back to the cache. Batch sizes 1, 2, 7, 16, 255, 256, 257 and 4096, with k at the first rows, on both sides of the first and second batch boundaries and at row 1000; under the default limits, with no time slice and with a byte cap of 64 (a few rows per batch); pulled by do:, next and atEnd"
 
-	#( 1 7 256 4096 ) do: [ :batch |
-		| cursor statement seen again |
-		db limits: (db limits rowsPerBatch: batch; yourself).
-		cursor := db query: (self overflowAt: 1000).
-		statement := cursor statement.
-		seen := OrderedCollection new.
-		self
-			should: [ cursor do: [ :row | seen add: (row at: 1) ] ]
-			raise: SQLiteError
-			withExceptionDo: [ :error |
-				self assert: error class identicalTo: SQLiteError.
-				self assert: error code equals: 1.
-				self assert: (error messageText includesSubstring: 'overflow') ].
-		self assert: seen size = 999 description: [ 'rows per batch ' , batch printString , ': ' , seen size printString , ' rows delivered' ].
-		self assert: seen asArray equals: (1 to: 999) asArray.
-		self assert: cursor rowCount equals: 999.
-		self assert: cursor isClosed.
-		again := db query: (self overflowAt: 1000).
-		self assert: again statement identicalTo: statement.
-		again close ]
+	| pulls limits |
+	pulls := {
+		         [ :cursor :seen | cursor do: [ :row | seen add: (row at: 1) ] ].
+		         [ :cursor :seen | [ cursor next ifNil: [ false ] ifNotNil: [ :row | seen add: (row at: 1). true ] ] whileTrue ].
+		         [ :cursor :seen | [ cursor atEnd ] whileFalse: [ seen add: (cursor next at: 1) ] ] }.
+	limits := {
+		          [ :l :batch | l rowsPerBatch: batch; yourself ].
+		          [ :l :batch | l rowsPerBatch: batch; timeSlice: 0; yourself ].
+		          [ :l :batch | l rowsPerBatch: batch; byteCap: 64; yourself ] }.
+	#( 1 2 7 16 255 256 257 4096 ) do: [ :batch |
+		(#( 1 2 3 1000 ) asSet
+			 addAll: { batch. batch + 1. batch + 2. 2 * batch. 2 * batch + 1 };
+			 yourself) asSortedCollection do: [ :k |
+			limits withIndexDo: [ :limit :l |
+				pulls withIndexDo: [ :pull :p |
+					| base cursor statement seen again what |
+					what := 'rows per batch ' , batch printString , ', failure at row ' , k printString , ', limits ' , l printString , ', pull '
+					        , p printString.
+					base := db limits.
+					db limits: (limit value: base copy value: batch).
+					cursor := db query: (self overflowAt: k rows: k + 3).
+					statement := cursor statement.
+					seen := OrderedCollection new.
+					self
+						should: [ pull value: cursor value: seen ]
+						raise: SQLiteError
+						withExceptionDo: [ :error |
+							self assert: error class identicalTo: SQLiteError.
+							self assert: error code equals: 1 ].
+					self assert: seen asArray = (1 to: k - 1) asArray description: [ what , ': ' , seen size printString , ' rows delivered' ].
+					self assert: cursor rowCount = (k - 1) description: what.
+					self assert: cursor isClosed description: what.
+					again := db query: (self overflowAt: k rows: k + 3).
+					self assert: again statement == statement description: what.
+					again close.
+					db limits: base ] ] ] ]
 ]
 
 { #category : 'tests' }
