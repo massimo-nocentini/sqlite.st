@@ -1011,8 +1011,11 @@ SQLiteConnection >> valueOf: sql [
 
 { #category : 'querying' }
 SQLiteConnection >> valueOf: sql with: values [
+	"The first column of the first row of sql bound to values, or nil; its cursor starts with a small batch (my limits' firstBatchRows rows), since only one row is read"
+
 	| cursor |
 	cursor := self query: sql with: values.
+	cursor startSmall.
 	^ [ cursor next ifNotNil: [ :row | row first ] ] ensure: [ cursor close ]
 ]
 

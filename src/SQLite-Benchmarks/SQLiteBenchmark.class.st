@@ -87,7 +87,6 @@ SQLiteBenchmark >> benchReads: db [
 		| count microseconds |
 		db limits: (db limits
 				 rowsPerBatch: batch;
-				 firstBatchRows: batch;
 				 yourself).
 		count := 0.
 		microseconds := self microsecondsToRun: [ db query: 'SELECT a, b, c, d, e, f FROM w' do: [ :row | count := count + 1 ] ].

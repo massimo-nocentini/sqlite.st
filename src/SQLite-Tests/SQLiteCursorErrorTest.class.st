@@ -85,7 +85,7 @@ SQLiteCursorErrorTest >> testNextSignalsAfterTheLastRow [
 
 { #category : 'tests' }
 SQLiteCursorErrorTest >> testRowsBeforeAFailureAtEveryBatchSize [
-	"The error is at row k: the k - 1 rows before it are delivered, in order, then the error (code 1); the cursor is closed with rowCount k - 1 and its statement goes back to the cache. Batch sizes 1, 2, 7, 16, 255, 256, 257 and 4096, with k at the first rows, on both sides of the first and second boundaries of full batches, of the first three batches growing from 16 rows (16, 32, 64 up to the batch size) and at row 1000; under the default limits (the first batch of 16 rows growing), with no time slice, with a byte cap of 64 (a few rows per batch) and with every batch full (firstBatchRows the batch size); pulled by do:, next, atEnd, nextBatch (never an empty batch) and next and nextBatch in turn"
+	"The error is at row k: the k - 1 rows before it are delivered, in order, then the error (code 1); the cursor is closed with rowCount k - 1 and its statement goes back to the cache. Batch sizes 1, 2, 7, 16, 255, 256, 257 and 4096, with k at the first rows, on both sides of the first and second boundaries of full batches, of the first three batches growing from 16 rows (16, 32, 64 up to the batch size) and at row 1000; under the default limits, with no time slice, with a byte cap of 64 (a few rows per batch) and with every batch full (firstBatchRows the batch size); pulled by do:, next, atEnd (full batches), nextBatch (never an empty batch; the first batch of 16 rows growing, except with every batch full), next and nextBatch in turn (full batches) and nextBatch and next in turn (growing)"
 
 	| pulls limits |
 	pulls := {
@@ -108,6 +108,16 @@ SQLiteCursorErrorTest >> testRowsBeforeAFailureAtEveryBatchSize [
 			         ifNil: [ false ]
 			         ifNotNil: [ :batch |
 				         batch do: [ :row | seen add: (row at: 1) ].
+				         true ] ] whileTrue ].
+		         [ :cursor :seen |
+		         [
+		         (cursor nextBatch ifNotNil: [ :batch |
+			          self assert: batch notEmpty.
+			          batch do: [ :row | seen add: (row at: 1) ].
+			          cursor next ])
+			         ifNil: [ false ]
+			         ifNotNil: [ :row |
+				         seen add: (row at: 1).
 				         true ] ] whileTrue ] }.
 	limits := {
 		          [ :l :batch | l rowsPerBatch: batch; yourself ].
