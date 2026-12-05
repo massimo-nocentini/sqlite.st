@@ -1,5 +1,5 @@
 "
-I test the failures that come after rows: a cursor delivers every row before the failure, at every batch size, then signals it at the next pull (`do:`, `next`, `atEnd`) and is closed, its statement back in the cache; the same for a timeout inside a batch (every row the plugin wrote before it) and for invalid UTF-8 in `#strict`. A failure at the first row of a batch is signalled at once, and the forms that read every row (`rowsOf:`, `execute:`, a write that answers rows) still signal it.
+I test the failures that come after rows: a cursor delivers every row before the failure, at every batch size, then signals it at the next pull (`do:`, `next`, `atEnd`, `nextBatch`, and `next` mixed with `nextBatch`) and is closed, its statement back in the cache; the same for a timeout inside a batch (every row the plugin wrote before it) and for invalid UTF-8 in `#strict`. A failure at the first row of a batch is signalled at once, and the forms that read every row (`rowsOf:`, `execute:`, a write that answers rows) still signal it.
 "
 Class {
 	#name : 'SQLiteCursorErrorTest',
@@ -85,13 +85,30 @@ SQLiteCursorErrorTest >> testNextSignalsAfterTheLastRow [
 
 { #category : 'tests' }
 SQLiteCursorErrorTest >> testRowsBeforeAFailureAtEveryBatchSize [
-	"The error is at row k: the k - 1 rows before it are delivered, in order, then the error (code 1); the cursor is closed with rowCount k - 1 and its statement goes back to the cache. Batch sizes 1, 2, 7, 16, 255, 256, 257 and 4096, with k at the first rows, on both sides of the first and second batch boundaries and at row 1000; under the default limits, with no time slice and with a byte cap of 64 (a few rows per batch); pulled by do:, next and atEnd"
+	"The error is at row k: the k - 1 rows before it are delivered, in order, then the error (code 1); the cursor is closed with rowCount k - 1 and its statement goes back to the cache. Batch sizes 1, 2, 7, 16, 255, 256, 257 and 4096, with k at the first rows, on both sides of the first and second batch boundaries and at row 1000; under the default limits, with no time slice and with a byte cap of 64 (a few rows per batch); pulled by do:, next, atEnd, nextBatch (never an empty batch) and next and nextBatch in turn"
 
 	| pulls limits |
 	pulls := {
 		         [ :cursor :seen | cursor do: [ :row | seen add: (row at: 1) ] ].
 		         [ :cursor :seen | [ cursor next ifNil: [ false ] ifNotNil: [ :row | seen add: (row at: 1). true ] ] whileTrue ].
-		         [ :cursor :seen | [ cursor atEnd ] whileFalse: [ seen add: (cursor next at: 1) ] ] }.
+		         [ :cursor :seen | [ cursor atEnd ] whileFalse: [ seen add: (cursor next at: 1) ] ].
+		         [ :cursor :seen |
+		         [
+		         cursor nextBatch
+			         ifNil: [ false ]
+			         ifNotNil: [ :batch |
+				         self assert: batch notEmpty.
+				         batch do: [ :row | seen add: (row at: 1) ].
+				         true ] ] whileTrue ].
+		         [ :cursor :seen |
+		         [
+		         (cursor next ifNotNil: [ :row |
+			          seen add: (row at: 1).
+			          cursor nextBatch ])
+			         ifNil: [ false ]
+			         ifNotNil: [ :batch |
+				         batch do: [ :row | seen add: (row at: 1) ].
+				         true ] ] whileTrue ] }.
 	limits := {
 		          [ :l :batch | l rowsPerBatch: batch; yourself ].
 		          [ :l :batch | l rowsPerBatch: batch; timeSlice: 0; yourself ].

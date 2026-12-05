@@ -1,7 +1,8 @@
 "
 I read the rows of a statement, a batch at a time: each batch is one call of the plugin, with a new Array of values, turned into `SQLiteRow`s before any block of the user runs. Between two batches the image runs; after a batch that the time slice ended I yield to the other processes. My connection's Mutex is held for one batch at a time, not across the user's blocks: another process may use the connection between two batches.
 
-- `next` (a row, or nil at the end), `atEnd`, `do:`, `collect:`, `select:`, `reject:`, `detect:ifNone:`, `inject:into:` (each closes me at the end, also on an error or an early exit), `upToEnd` (an Array), `rowCount` (the rows delivered so far), `columnNames`, `close`.
+- `next` (a row, or nil at the end), `atEnd`, `do:`, `collect:`, `select:`, `reject:`, `detect:ifNone:`, `inject:into:` (each closes me at the end, also on an error or an early exit), `upToEnd` (an Array), `rowCount` (the rows delivered so far), `columnNames`, `close`, `isClosed`.
+- `nextBatch`: the rows that follow, a batch at a time (the rest of my current batch, else the next call of the plugin): a non-empty Array of `SQLiteRow`s, or nil at the end and once I am closed. It mixes with `next`, and a failure after rows comes at the `nextBatch` after them, as at the next `next`. With `close`, `isClosed` and `canSkipFailed` (false: a failure resets my statement, no row after it can be read) it is the batch source protocol of lazy sequences (lazy.st's `LazySequence opening:`).
 
 At the end of the rows, or at `close`, my statement goes back to the connection's cache (or is reset, or released, when I own it). A cursor left open keeps its statement in the middle of its rows, and so the connection's read transaction: another connection's COMMIT is then busy until I am closed or collected.
 
@@ -46,6 +47,13 @@ SQLiteCursor >> atEnd [
 	[ position < rows size ] whileFalse: [
 		atEnd ifTrue: [ ^ true ].
 		self fetchBatch ].
+	^ false
+]
+
+{ #category : 'testing' }
+SQLiteCursor >> canSkipFailed [
+	"No: a failure resets my statement, so no row after it can be read (the batch source protocol of lazy sequences)"
+
 	^ false
 ]
 
@@ -188,6 +196,22 @@ SQLiteCursor >> next [
 	position := position + 1.
 	rowCount := rowCount + 1.
 	^ rows at: position
+]
+
+{ #category : 'accessing' }
+SQLiteCursor >> nextBatch [
+	"The rows that follow, as a non-empty Array: the rest of my current batch, else the next batch of the plugin (one call, the time slice, byte cap and busy retries as for next). Nil at the end, and once I am closed. A failure that came after the rows of the last batch is signalled here, after I closed, as by next"
+
+	| batch |
+	[ position < rows size ] whileFalse: [
+		atEnd ifTrue: [ ^ nil ].
+		self fetchBatch ].
+	batch := position = 0
+		         ifTrue: [ rows ]
+		         ifFalse: [ rows copyFrom: position + 1 to: rows size ].
+	position := rows size.
+	rowCount := rowCount + batch size.
+	^ batch
 ]
 
 { #category : 'enumerating' }

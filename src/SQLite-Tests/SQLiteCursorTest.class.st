@@ -1,5 +1,5 @@
 "
-I test cursors and rows: access by index and name, `upToEnd`, `rowCount`, an early `close`, rows that stay valid after the cursor moved on, batches of 1 and 4096 rows, a byte cap of 1, the enumerations closing the cursor (so that another connection can commit), a column added between two batches, duplicate column names, the end of a `#strict` cursor, a second cursor on a statement, a statement reset under its cursor, and the inspector tab of a row.
+I test cursors and rows: access by index and name, `upToEnd`, `rowCount`, an early `close`, rows that stay valid after the cursor moved on, batches of 1 and 4096 rows, a byte cap of 1, the enumerations closing the cursor (so that another connection can commit), a column added between two batches, duplicate column names, the end of a `#strict` cursor, a second cursor on a statement, a statement reset under its cursor, the inspector tab of a row, and `nextBatch` (the batch source protocol of lazy sequences: batches of the plugin, mixed with `next`, nil at the end and once closed, a write that answers rows, an image restart).
 "
 Class {
 	#name : 'SQLiteCursorTest',
@@ -147,6 +147,95 @@ SQLiteCursorTest >> testInspectorTab [
 	presenter := row perform: context methodSelector with: context newPresenterBuilder.
 	self assert: presenter items size equals: 2.
 	self assert: presenter items first equals: 'a' -> 1
+]
+
+{ #category : 'tests' }
+SQLiteCursorTest >> testNextBatch [
+	"Each nextBatch answers the rows of one call of the plugin, as a non-empty Array of rows, then nil at the end (again and again); the statement goes back to the cache at the end"
+
+	| cursor statement batches again |
+	cursor := db query: (self numbers: 1).
+	self deny: cursor canSkipFailed.
+	cursor close.
+	db limits: (db limits rowsPerBatch: 256; yourself).
+	cursor := db query: (self numbers: 1000).
+	statement := cursor statement.
+	batches := OrderedCollection new.
+	[ cursor nextBatch ifNil: [ false ] ifNotNil: [ :batch | batches add: batch. true ] ] whileTrue.
+	self assert: (batches collect: [ :each | each size ]) asArray equals: #( 256 256 256 232 ).
+	self assert: (batches allSatisfy: [ :each | each class == Array ]).
+	self assert: (batches inject: #(  ) into: [ :all :each | all , (each collect: [ :row | row values ]) ]) equals: ((1 to: 1000) collect: [ :x | { x. x * x } ]) asArray.
+	self assert: batches first first columnNames equals: #( 'x' 'square' ).
+	self assert: cursor rowCount equals: 1000.
+	self assert: cursor nextBatch isNil.
+	self assert: cursor next isNil.
+	self assert: cursor atEnd.
+	cursor close.
+	self assert: cursor isClosed.
+	self assert: cursor nextBatch isNil.
+	again := db query: (self numbers: 1000).
+	self assert: again statement identicalTo: statement.
+	again close.
+	"no row at all; a byte cap of 1 (a row per call); a closed cursor"
+	self assert: (db query: 'SELECT 1 WHERE 0') nextBatch isNil.
+	db limits: (db limits byteCap: 1; yourself).
+	cursor := db query: (self numbers: 3).
+	self assert: (cursor nextBatch collect: [ :row | row first ]) equals: #( 1 ).
+	self assert: (cursor nextBatch collect: [ :row | row first ]) equals: #( 2 ).
+	cursor close.
+	self assert: cursor nextBatch isNil.
+	self assert: cursor rowCount equals: 2
+]
+
+{ #category : 'tests' }
+SQLiteCursorTest >> testNextBatchAfterARestart [
+	"A cursor of a previous session of the image: its next batch signals SQLiteClosed (#restart) and it is closed (a real restart is tested by script, see the commit that added nextBatch)"
+
+	| cursor |
+	db limits: (db limits rowsPerBatch: 10; yourself).
+	cursor := db query: (self numbers: 100).
+	self assert: cursor nextBatch size equals: 10.
+	self handle: db handle.
+	SQLitePrimitives testHook: #session value: Object new.
+	self should: [ cursor nextBatch ] raise: SQLiteClosed withExceptionDo: [ :error | self assert: error reason equals: #restart ].
+	self assert: cursor isClosed.
+	self assert: cursor nextBatch isNil.
+	self assert: cursor rowCount equals: 10
+]
+
+{ #category : 'tests' }
+SQLiteCursorTest >> testNextBatchAndNextInterleaved [
+	"next and nextBatch share the batch: nextBatch answers the rest of the current one, next takes the first row of the next one"
+
+	| cursor seen sizes |
+	db limits: (db limits rowsPerBatch: 7; yourself).
+	cursor := db query: (self numbers: 30).
+	seen := OrderedCollection new.
+	sizes := OrderedCollection new.
+	seen add: cursor next first.
+	sizes add: (cursor nextBatch
+			 do: [ :row | seen add: row first ];
+			 size).
+	sizes add: (cursor nextBatch
+			 do: [ :row | seen add: row first ];
+			 size).
+	seen add: cursor next first.
+	seen add: cursor next first.
+	self deny: cursor atEnd.
+	sizes add: (cursor nextBatch
+			 do: [ :row | seen add: row first ];
+			 size).
+	[ cursor next ifNil: [ false ] ifNotNil: [ :row | seen add: row first. true ] ] whileTrue.
+	self assert: sizes asArray equals: #( 6 7 5 ).
+	self assert: seen asArray equals: (1 to: 30) asArray.
+	self assert: cursor rowCount equals: 30.
+	self assert: cursor nextBatch isNil.
+	"a write that answers rows reads them all at its first pull: one batch"
+	db execute: 'CREATE TABLE t(x)'.
+	cursor := db query: 'INSERT INTO t WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20) SELECT x FROM c RETURNING x'.
+	self assert: (cursor nextBatch collect: [ :row | row first ]) equals: (1 to: 20) asArray.
+	self assert: cursor nextBatch isNil.
+	self assert: (db valueOf: 'SELECT count(*) FROM t') equals: 20
 ]
 
 { #category : 'tests' }
