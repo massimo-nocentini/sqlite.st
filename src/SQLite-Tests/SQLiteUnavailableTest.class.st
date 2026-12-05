@@ -122,7 +122,14 @@ SQLiteUnavailableTest >> testLimitsWork [
 	| limits strict |
 	limits := SQLiteLimits default.
 	self assert: limits rowsPerBatch equals: 256.
+	self assert: limits firstBatchRows equals: 16.
 	self assert: limits byteCap equals: 1048576.
+	self assert: limits copy equals: limits.
+	self deny: (limits copy firstBatchRows: 256; yourself) equals: limits.
+	self assert: ((limits copy firstBatchRows: 4096; yourself) printString includesSubstring: 'first 4096').
+	#( 0 4097 nil 1.5 ) do: [ :bad | self should: [ limits copy firstBatchRows: bad ] raise: SQLiteArgumentError ].
+	"limits of an older sqlite.st, made before firstBatchRows: the default"
+	self assert: (limits copy instVarNamed: 'firstBatchRows' put: nil; yourself) firstBatchRows equals: 16.
 	self assert: limits timeout isNil.
 	self assert: limits timeSliceMilliseconds equals: 50.
 	self assert: limits timeSliceWord equals: 16rFFFFFFFF.

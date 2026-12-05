@@ -85,7 +85,7 @@ SQLiteCursorErrorTest >> testNextSignalsAfterTheLastRow [
 
 { #category : 'tests' }
 SQLiteCursorErrorTest >> testRowsBeforeAFailureAtEveryBatchSize [
-	"The error is at row k: the k - 1 rows before it are delivered, in order, then the error (code 1); the cursor is closed with rowCount k - 1 and its statement goes back to the cache. Batch sizes 1, 2, 7, 16, 255, 256, 257 and 4096, with k at the first rows, on both sides of the first and second batch boundaries and at row 1000; under the default limits, with no time slice and with a byte cap of 64 (a few rows per batch); pulled by do:, next, atEnd, nextBatch (never an empty batch) and next and nextBatch in turn"
+	"The error is at row k: the k - 1 rows before it are delivered, in order, then the error (code 1); the cursor is closed with rowCount k - 1 and its statement goes back to the cache. Batch sizes 1, 2, 7, 16, 255, 256, 257 and 4096, with k at the first rows, on both sides of the first and second boundaries of full batches, of the first three batches growing from 16 rows (16, 32, 64 up to the batch size) and at row 1000; under the default limits (the first batch of 16 rows growing), with no time slice, with a byte cap of 64 (a few rows per batch) and with every batch full (firstBatchRows the batch size); pulled by do:, next, atEnd, nextBatch (never an empty batch) and next and nextBatch in turn"
 
 	| pulls limits |
 	pulls := {
@@ -112,10 +112,16 @@ SQLiteCursorErrorTest >> testRowsBeforeAFailureAtEveryBatchSize [
 	limits := {
 		          [ :l :batch | l rowsPerBatch: batch; yourself ].
 		          [ :l :batch | l rowsPerBatch: batch; timeSlice: 0; yourself ].
-		          [ :l :batch | l rowsPerBatch: batch; byteCap: 64; yourself ] }.
+		          [ :l :batch | l rowsPerBatch: batch; byteCap: 64; yourself ].
+		          [ :l :batch | l rowsPerBatch: batch; firstBatchRows: batch; yourself ] }.
 	#( 1 2 7 16 255 256 257 4096 ) do: [ :batch |
+		| one two three |
+		one := 16 min: batch.
+		two := one + (32 min: batch).
+		three := two + (64 min: batch).
 		(#( 1 2 3 1000 ) asSet
 			 addAll: { batch. batch + 1. batch + 2. 2 * batch. 2 * batch + 1 };
+			 addAll: { one. one + 1. two. two + 1. three + 1 };
 			 yourself) asSortedCollection do: [ :k |
 			limits withIndexDo: [ :limit :l |
 				pulls withIndexDo: [ :pull :p |

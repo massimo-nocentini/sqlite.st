@@ -2,6 +2,7 @@
 I am the limits of a connection, a value object that every connection copies (`SQLite defaultLimits` for a new one; `connection limits:` to change them):
 
 - `rowsPerBatch` (1 to 4096, 256 by default): the rows one call of the plugin fetches at most;
+- `firstBatchRows` (1 to 4096, 16 by default): the rows of the first call of the plugin of a cursor read by `next`, `atEnd` or `nextBatch`; each later call of the cursor fetches twice as many as the one before, up to `rowsPerBatch` (16, 32, 64, 128, 256, 256, ...), so that a cursor read only for its first rows (`next` a few times, a lazy `take: 10`) does not pay for a whole batch, while reading every row makes only a few more calls. `firstBatchRows: limits rowsPerBatch` gives every call the full batch. A cursor's `do:` and the enumerations built on it (`rowsOf:`), `execute:` and the writes step in batches of `rowsPerBatch` from the start;
 - `byteCap` (bytes, 1 MiB by default): a batch ends after a row that reaches it (a larger row comes alone);
 - `timeSlice` (milliseconds; nil: the plugin's default, 50 natively and 20 on WebAssembly; 0: none): a batch ends between two rows after it, so that the image runs between the calls (a cursor yields then); it is also the period of the busy retry;
 - `timeout` (milliseconds, or nil: none, the default): the time one execution of a statement may spend in SQLite, summed over its calls; past it the statement is cut and `SQLiteTimeout` is signalled. There is no default timeout: on the web VM a step blocks the worker, and a Stop pressed during a step that does not end within about 3 s replaces the worker and loses the unsaved changes, so set one there (for example `connection timeout: 2 seconds`) for long or untrusted queries; natively a runaway statement (an endless recursive CTE) blocks the image until it ends or the process is killed;
@@ -16,6 +17,7 @@ Class {
 	#superclass : 'Object',
 	#instVars : [
 		'rowsPerBatch',
+		'firstBatchRows',
 		'byteCap',
 		'timeSlice',
 		'timeout',
@@ -70,10 +72,11 @@ SQLiteLimits class >> strict [
 SQLiteLimits >> = anObject [
 	^ self class = anObject class and: [
 		  rowsPerBatch = anObject rowsPerBatch and: [
-			  byteCap = anObject byteCap and: [
-				  timeSlice = anObject timeSlice and: [
-					  timeout = anObject timeout and: [
-						  textMode = anObject textMode and: [ busyTimeout = anObject busyTimeout and: [ sqlLimits = anObject sqlLimits ] ] ] ] ] ] ]
+			  self firstBatchRows = anObject firstBatchRows and: [
+				  byteCap = anObject byteCap and: [
+					  timeSlice = anObject timeSlice and: [
+						  timeout = anObject timeout and: [
+							  textMode = anObject textMode and: [ busyTimeout = anObject busyTimeout and: [ sqlLimits = anObject sqlLimits ] ] ] ] ] ] ] ]
 ]
 
 { #category : 'accessing' }
@@ -105,9 +108,23 @@ SQLiteLimits >> byteCap: anInteger [
 	byteCap := anInteger
 ]
 
+{ #category : 'accessing' }
+SQLiteLimits >> firstBatchRows [
+	"The rows of a cursor's first call of the plugin (at most rowsPerBatch); each later call fetches twice as many, up to rowsPerBatch. (Nil in limits made before I had it, as by an older sqlite.st loaded in the image: the default.)"
+
+	^ firstBatchRows ifNil: [ 16 ]
+]
+
+{ #category : 'accessing' }
+SQLiteLimits >> firstBatchRows: anInteger [
+	(anInteger isInteger and: [ anInteger between: 1 and: 4096 ]) ifFalse: [
+		^ SQLiteArgumentError signal: 'firstBatchRows must be an Integer from 1 to 4096' value: anInteger ].
+	firstBatchRows := anInteger
+]
+
 { #category : 'comparing' }
 SQLiteLimits >> hash [
-	^ ((rowsPerBatch hash bitXor: byteCap hash) bitXor: (timeout hash bitXor: textMode hash)) bitXor: sqlLimits hash
+	^ (((rowsPerBatch hash bitXor: self firstBatchRows hash) bitXor: byteCap hash) bitXor: (timeout hash bitXor: textMode hash)) bitXor: sqlLimits hash
 ]
 
 { #category : 'initialization' }
@@ -118,6 +135,7 @@ SQLiteLimits >> initialize [
 	SQLitePrimitives pluginInfo ifNotNil: [ :info |
 		rowsPerBatch := info at: 11.
 		byteCap := info at: 13 ].
+	firstBatchRows := 16.
 	timeSlice := nil.
 	timeout := nil.
 	textMode := #string.
@@ -162,6 +180,7 @@ SQLiteLimits >> printOn: aStream [
 	super printOn: aStream.
 	aStream
 		nextPutAll: '(rows '; print: rowsPerBatch;
+		nextPutAll: ' first '; print: self firstBatchRows;
 		nextPutAll: ' bytes '; print: byteCap;
 		nextPutAll: ' slice '; print: timeSlice;
 		nextPutAll: ' timeout '; print: timeout;

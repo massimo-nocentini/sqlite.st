@@ -1,5 +1,5 @@
 "
-I test cursors and rows: access by index and name, `upToEnd`, `rowCount`, an early `close`, rows that stay valid after the cursor moved on, batches of 1 and 4096 rows, a byte cap of 1, the enumerations closing the cursor (so that another connection can commit), a column added between two batches, duplicate column names, the end of a `#strict` cursor, a second cursor on a statement, a statement reset under its cursor, the inspector tab of a row, and `nextBatch` (the batch source protocol of lazy sequences: batches of the plugin, mixed with `next`, nil at the end and once closed, a write that answers rows, an image restart).
+I test cursors and rows: access by index and name, `upToEnd`, `rowCount`, an early `close`, rows that stay valid after the cursor moved on, batches of 1 and 4096 rows, a byte cap of 1, the first batch of `firstBatchRows` rows doubling to `rowsPerBatch` (and `execute:` in full batches), the enumerations closing the cursor (so that another connection can commit), a column added between two batches, duplicate column names, the end of a `#strict` cursor, a second cursor on a statement, a statement reset under its cursor, the inspector tab of a row, and `nextBatch` (the batch source protocol of lazy sequences: batches of the plugin, mixed with `next`, nil at the end and once closed, a write that answers rows, an image restart).
 "
 Class {
 	#name : 'SQLiteCursorTest',
@@ -135,6 +135,66 @@ SQLiteCursorTest >> testEnumerations [
 ]
 
 { #category : 'tests' }
+SQLiteCursorTest >> testFirstBatchGrows [
+"A cursor read by next or nextBatch: its first call of the plugin fetches firstBatchRows rows (at most rowsPerBatch), each later call twice as many as the one before, up to rowsPerBatch; next and nextBatch share the batches. do: and the enumerations on it (rowsOf:, upToEnd, collect:, detect:ifNone:), and execute:, step in full batches"
+
+	| sizesOf calls cursor seen |
+	sizesOf := [ :n |
+	           | c sizes |
+	           c := db query: (self numbers: n).
+	           sizes := OrderedCollection new.
+	           [ c nextBatch ifNil: [ false ] ifNotNil: [ :batch | sizes add: batch size. true ] ] whileTrue.
+	           sizes asArray ].
+	db limits: (db limits rowsPerBatch: 20; firstBatchRows: 3; yourself).
+	self assert: (sizesOf value: 100) equals: #( 3 6 12 20 20 20 19 ).
+	self assert: (sizesOf value: 2) equals: #( 2 ).
+	db limits: (db limits rowsPerBatch: 5; firstBatchRows: 16; yourself).
+	self assert: (sizesOf value: 12) equals: #( 5 5 2 ).
+	db limits: (db limits rowsPerBatch: 4096; firstBatchRows: 1; yourself).
+	self assert: (sizesOf value: 100) equals: #( 1 2 4 8 16 32 37 ).
+	"next takes from the batch, nextBatch answers its rest; the growth goes on by call"
+	db limits: (db limits rowsPerBatch: 256; firstBatchRows: 4; yourself).
+	cursor := db query: (self numbers: 30).
+	seen := OrderedCollection new.
+	seen add: cursor next first.
+	self assert: (cursor nextBatch collect: [ :row | row first ]) equals: #( 2 3 4 ).
+	seen addAll: #( 2 3 4 ).
+	seen add: cursor next first.
+	self assert: (cursor nextBatch collect: [ :row | row first ]) equals: (6 to: 12) asArray.
+	seen addAll: (6 to: 12).
+	[ cursor next ifNil: [ false ] ifNotNil: [ :row | seen add: row first. true ] ] whileTrue.
+	self assert: seen asArray equals: (1 to: 30) asArray.
+	self assert: cursor rowCount equals: 30.
+	"the calls of the plugin, by its statistics, under the default limits: next and nextBatch read 1000 rows in 7 calls (16 32 64 128 256 256 248), atEnd too; do: and what is built on it, and execute:, in 4 (256 256 256 232)"
+	db limits: SQLiteLimits default.
+	calls := [ :aBlock |
+	         | before |
+	         before := SQLite statistics at: #fetchCalls.
+	         aBlock value.
+	         (SQLite statistics at: #fetchCalls) - before ].
+	self assert: (calls value: [ | c | c := db query: (self numbers: 1000). [ c next notNil ] whileTrue ]) equals: 7.
+	self assert: (calls value: [ | c | c := db query: (self numbers: 1000). [ c nextBatch notNil ] whileTrue ]) equals: 7.
+	self assert: (calls value: [ | c | c := db query: (self numbers: 1000). [ c atEnd ] whileFalse: [ c next ] ]) equals: 7.
+	self assert: (calls value: [ (db query: (self numbers: 1000)) next; close ]) equals: 1.
+	self assert: (calls value: [ (db query: (self numbers: 1000)) do: [ :row | row ] ]) equals: 4.
+	self assert: (calls value: [ (db query: (self numbers: 1000)) upToEnd ]) equals: 4.
+	self assert: (calls value: [ (db query: (self numbers: 1000)) collect: [ :row | row first ] ]) equals: 4.
+	self assert: (calls value: [ db rowsOf: (self numbers: 1000) ]) equals: 4.
+	self assert: (calls value: [ db query: (self numbers: 1000) do: [ :row | row ] ]) equals: 4.
+	self assert: (calls value: [ (db query: (self numbers: 1000)) detect: [ :row | row first = 300 ] ifNone: [ nil ] ]) equals: 2.
+	self assert: (calls value: [ db execute: (self numbers: 1000) ]) equals: 4.
+	"do: after next goes on growing"
+	self assert: (calls value: [ | c | c := db query: (self numbers: 1000). c next. c do: [ :row | row ] ]) equals: 7.
+	"every call full"
+	db limits: (db limits firstBatchRows: 256; yourself).
+	self assert: (calls value: [ | c | c := db query: (self numbers: 1000). [ c next notNil ] whileTrue ]) equals: 4.
+	"a closed cursor enumerates nothing"
+	cursor := db query: (self numbers: 10).
+	cursor close.
+	self assert: (cursor collect: [ :row | row ]) equals: #(  )
+]
+
+{ #category : 'tests' }
 SQLiteCursorTest >> testInspectorTab [
 	| row context presenter |
 	row := (db rowsOf: 'SELECT 1 AS a, ''b'' AS b') first.
@@ -157,7 +217,14 @@ SQLiteCursorTest >> testNextBatch [
 	cursor := db query: (self numbers: 1).
 	self deny: cursor canSkipFailed.
 	cursor close.
-	db limits: (db limits rowsPerBatch: 256; yourself).
+	"the default limits: a first batch of 16 rows, doubling to 256"
+	cursor := db query: (self numbers: 1000).
+	batches := OrderedCollection new.
+	[ cursor nextBatch ifNil: [ false ] ifNotNil: [ :batch | batches add: batch. true ] ] whileTrue.
+	self assert: (batches collect: [ :each | each size ]) asArray equals: #( 16 32 64 128 256 256 248 ).
+	self assert: (batches inject: #(  ) into: [ :all :each | all , (each collect: [ :row | row first ]) ]) equals: (1 to: 1000) asArray.
+	"every batch full"
+	db limits: (db limits rowsPerBatch: 256; firstBatchRows: 256; yourself).
 	cursor := db query: (self numbers: 1000).
 	statement := cursor statement.
 	batches := OrderedCollection new.

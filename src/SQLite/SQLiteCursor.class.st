@@ -1,8 +1,8 @@
 "
-I read the rows of a statement, a batch at a time: each batch is one call of the plugin, with a new Array of values, turned into `SQLiteRow`s before any block of the user runs. Between two batches the image runs; after a batch that the time slice ended I yield to the other processes. My connection's Mutex is held for one batch at a time, not across the user's blocks: another process may use the connection between two batches.
+I read the rows of a statement, a batch at a time: each batch is one call of the plugin, with a new Array of values, turned into `SQLiteRow`s before any block of the user runs. Read by `next`, `atEnd` or `nextBatch`, my first batch has my limits' `firstBatchRows` rows (16 by default) and each later one twice as many, up to `rowsPerBatch` (256 by default): reading only the first rows costs a small batch, reading them all a few more calls. `do:` and the enumerations built on it (`collect:`, `select:`, `reject:`, `detect:ifNone:`, `inject:into:`, `upToEnd`, and so the connection's `rowsOf:` and `query:do:`), which read every row unless their block leaves early, fetch full batches of `rowsPerBatch` from the start, as before the growth. Between two batches the image runs; after a batch that the time slice ended I yield to the other processes. My connection's Mutex is held for one batch at a time, not across the user's blocks: another process may use the connection between two batches.
 
 - `next` (a row, or nil at the end), `atEnd`, `do:`, `collect:`, `select:`, `reject:`, `detect:ifNone:`, `inject:into:` (each closes me at the end, also on an error or an early exit), `upToEnd` (an Array), `rowCount` (the rows delivered so far), `columnNames`, `close`, `isClosed`.
-- `nextBatch`: the rows that follow, a batch at a time (the rest of my current batch, else the next call of the plugin): a non-empty Array of `SQLiteRow`s, or nil at the end and once I am closed. It mixes with `next`, and a failure after rows comes at the `nextBatch` after them, as at the next `next`. With `close`, `isClosed` and `canSkipFailed` (false: a failure resets my statement, no row after it can be read) it is the batch source protocol of lazy sequences (lazy.st's `LazySequence opening:`).
+- `nextBatch`: the rows that follow, a batch at a time (the rest of my current batch, else the next call of the plugin: 16, 32, 64, 128, then 256 rows under the default limits): a non-empty Array of `SQLiteRow`s, or nil at the end and once I am closed. It mixes with `next`, and a failure after rows comes at the `nextBatch` after them, as at the next `next`. With `close`, `isClosed` and `canSkipFailed` (false: a failure resets my statement, no row after it can be read) it is the batch source protocol of lazy sequences (lazy.st's `LazySequence opening:`).
 
 At the end of the rows, or at `close`, my statement goes back to the connection's cache (or is reset, or released, when I own it). A cursor left open keeps its statement in the middle of its rows, and so the connection's read transaction: another connection's COMMIT is then busy until I am closed or collected.
 
@@ -26,7 +26,8 @@ Class {
 		'started',
 		'sliced',
 		'columns',
-		'failure'
+		'failure',
+		'batchRows'
 	],
 	#category : 'SQLite-Core',
 	#package : 'SQLite',
@@ -102,6 +103,7 @@ SQLiteCursor >> detect: aBlock ifNone: noneBlock [
 SQLiteCursor >> do: aBlock [
 	"Evaluate aBlock with each row; close me at the end, also on an error or a non-local return"
 
+	self startInFullBatches.
 	[ [ self next ifNil: [ false ] ifNotNil: [ :row | aBlock value: row. true ] ] whileTrue ] ensure: [ self close ]
 ]
 
@@ -134,10 +136,14 @@ SQLiteCursor >> fetchBatch [
 
 { #category : 'private' }
 SQLiteCursor >> fetchFromPlugin [
-	"Inside critical: one batch from the plugin"
+	"Inside critical: one batch from the plugin: firstBatchRows rows the first time, twice as many each later time, up to rowsPerBatch"
 
-	| result |
-	result := statement fetch: statement limits rowsPerBatch execution: execution collect: true.
+	| result limits |
+	limits := statement limits.
+	batchRows := batchRows
+		             ifNil: [ limits firstBatchRows min: limits rowsPerBatch ]
+		             ifNotNil: [ batchRows * 2 min: limits rowsPerBatch ].
+	result := statement fetch: batchRows execution: execution collect: true.
 	execution := (result at: 3) at: 9.
 	rows := (result at: 2) asArray.
 	position := 0.
@@ -250,6 +256,14 @@ SQLiteCursor >> setStatement: aStatement returningTo: aCacheOrSymbol [
 	rowCount := 0.
 	execution := 0.
 	started := false
+]
+
+{ #category : 'private' }
+SQLiteCursor >> startInFullBatches [
+	"Before my first call of the plugin: no small first batch, every call fetches rowsPerBatch rows (for the enumerations that read every row; the growth from firstBatchRows is for next and nextBatch, which may stop after a few rows)"
+
+	batchRows ifNotNil: [ ^ self ].
+	statement ifNotNil: [ :s | batchRows := s limits rowsPerBatch ]
 ]
 
 { #category : 'accessing' }
