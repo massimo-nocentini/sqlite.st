@@ -549,6 +549,41 @@ SQLiteCallbackTest >> testReopenFromABlockRefused [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testReopenWithoutTheKitIsRefused [
+	"A connection with blocks is not reopened where the plugin cannot call back (a VM without the kit's backend, WebAssembly or PHARO_CBK_BACKEND=none, simulated here by the backend CallbackKit remembers for this session): CallbackKitUnavailable, and it stays closed, so that its authorizer is never dropped silently (agy u6 A9: after a save and a start without the backend, a table the authorizer denied became readable). Where the backend is back, the reopen registers the blocks again"
+
+	| connection backends saved error |
+	connection := self open: 'reopen-none.db'.
+	connection execute: 'CREATE TABLE secret(x); INSERT INTO secret VALUES (42)'.
+	connection authorizer: [ :action :table |
+		table = 'secret'
+			ifTrue: [ #deny ]
+			ifFalse: [ #ok ] ].
+	self should: [ connection rowsOf: 'SELECT x FROM secret' ] raise: SQLiteAuth.
+	connection close.
+	backends := CallbackKit classPool at: #Backends.
+	saved := backends at: SQLitePrimitives.
+	backends at: SQLitePrimitives put: #none.
+	[
+	error := [
+	         connection reopen.
+	         nil ]
+		         on: CallbackKitUnavailable
+		         do: [ :e | e ] ] ensure: [ backends at: SQLitePrimitives put: saved ].
+	self assert: error class equals: CallbackKitUnavailable.
+	self deny: connection isOpen.
+	connection reopen.
+	self should: [ connection rowsOf: 'SELECT x FROM secret' ] raise: SQLiteAuth.
+	connection authorizer: nil.
+	self assert: (connection valueOf: 'SELECT x FROM secret') equals: 42.
+	"without blocks the connection reopens anywhere"
+	connection close.
+	backends at: SQLitePrimitives put: #none.
+	[ connection reopen ] ensure: [ backends at: SQLitePrimitives put: saved ].
+	self assert: (connection valueOf: 'SELECT x FROM secret') equals: 42
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testReopenRegistersTheBlocksAgain [
 
 	| connection denied |

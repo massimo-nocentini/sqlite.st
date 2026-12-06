@@ -292,10 +292,13 @@ SQLiteCallbacks >> progressEvery: milliseconds do: aBlockOrNil [
 
 { #category : 'registering' }
 SQLiteCallbacks >> registerAgain [
-	"Inside critical, at a (re)open of my connection: the plugin knows none of my blocks (a new handle): register them again, with their tags, where the plugin can call back. The operations of before are gone"
+	"Inside critical, at a (re)open of my connection: the plugin knows none of my blocks (a new handle): register them again, with their tags. The operations of before are gone. Where the plugin cannot call back (a VM without the kit's backend: WebAssembly, PHARO_CBK_BACKEND=none), signal CallbackKitUnavailable when blocks are registered: the open is abandoned and my connection stays closed, rather than open without its authorizer, its progress block or its functions (SQLiteConnection>>#open closes it when this fails)"
 
 	running := OrderedCollection new.
-	(CallbackKit isAvailableFor: SQLitePrimitives) ifFalse: [ ^ self ].
+	(CallbackKit isAvailableFor: SQLitePrimitives) ifFalse: [
+		self isEmpty ifTrue: [ ^ self ].
+		^ CallbackKitUnavailable signal: 'SQLitePrimitives: the plugin cannot call back on this VM (' , (CallbackKit describeBackendOf: SQLitePrimitives)
+			  , '), so the blocks registered on this connection (its authorizer, progress block, functions or collations) cannot be registered again: it stays closed' ].
 	functions do: [ :each |
 		self
 			check: (SQLitePrimitives
