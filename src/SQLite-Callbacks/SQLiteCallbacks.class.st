@@ -377,18 +377,21 @@ SQLiteCallbacks >> setConnection: aConnection [
 SQLiteCallbacks >> step: aStatement into: values max: maxRows limits: words header: header [
 	"Inside critical: one batch of aStatement (primStep) as one operation of the kit: its answer as SQLitePrimitives class>>#primStep:into:max:limits:header:wide:, or a SQLiteFailure. When the caller unwinds out of a block (an error, terminate), the operation is closed and aStatement is reset at its next use"
 
-	| op entry |
+	| op entry statementHandle wide |
 	op := self newOperation.
+	"(the handle cannot change while the operation runs: its statement cannot be released from a block)"
+	statementHandle := aStatement handle.
+	wide := op wideProto.
 	entry := running addLast: op -> aStatement.
 	^ [
 	  [
 	  op run: [
 		  SQLitePrimitives
-			  primStep: aStatement handle
+			  primStep: statementHandle
 			  into: values
 			  max: maxRows
 			  limits: words
 			  header: header
-			  wide: op wideProto
+			  wide: wide
 			  op: op ] ] ifCurtailed: [ aStatement callbackExecutionAbandoned ] ] ensure: [ running remove: entry ifAbsent: [ nil ] ]
 ]

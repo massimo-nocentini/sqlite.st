@@ -18,7 +18,7 @@ Metacello new
 	load.
 ```
 
-or `repository: 'tonel:///path/to/sqlite.st/src'` for a local clone. The groups are `Core` (the package `SQLite`), `Tests` (`SQLite-Tests`), `Benchmarks` (`SQLite-Benchmarks`, not loaded by default), `Callbacks` (`SQLite-Callbacks`: functions, aggregates, collations, an authorizer and a progress block in Smalltalk, below; not loaded by default), `CallbacksTests` (`SQLite-Callbacks-Tests`) and `default` (`Core` and `Tests`). There is no dependency, but for `Callbacks`, which needs the image's half of the VM's callback kit already in the image: the group `Callbacks` of [vm-plugins-primitives.st](https://github.com/massimo-nocentini/vm-plugins-primitives.st) (the package `CallbackKit`, in the batteries image), loaded first:
+or `repository: 'tonel:///path/to/sqlite.st/src'` for a local clone. The groups are `Core` (the package `SQLite`), `Tests` (`SQLite-Tests`), `Benchmarks` (`SQLite-Benchmarks`, not loaded by default), `Callbacks` (`SQLite-Callbacks`: functions, aggregates, collations, an authorizer and a progress block in Smalltalk, below; not loaded by default), `CallbacksTests` (`SQLite-Callbacks-Tests`), `CallbacksBenchmarks` (`SQLite-Callbacks-Benchmarks`) and `default` (`Core` and `Tests`). There is no dependency, but for `Callbacks`, which needs the image's half of the VM's callback kit already in the image: the group `Callbacks` of [vm-plugins-primitives.st](https://github.com/massimo-nocentini/vm-plugins-primitives.st) (the package `CallbackKit`, in the batteries image), loaded first:
 
 ```smalltalk
 Metacello new

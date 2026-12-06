@@ -8,6 +8,7 @@ The baseline of SQLite (https://github.com/massimo-nocentini/sqlite.st): SQLite 
 - `Benchmarks` (`SQLite-Benchmarks`: not loaded by default);
 - `Callbacks` (`SQLite-Callbacks`: functions, aggregates and window functions, collations, an authorizer and a progress block written in Smalltalk, which SQLite runs through the callback kit of the VM: `SQLiteConnection>>#createFunction:arguments:do:` and the others of `SQLiteCallbacks`; not loaded by default);
 - `CallbacksTests` (`SQLite-Callbacks-Tests`: `SQLiteCallbackTest`);
+- `CallbacksBenchmarks` (`SQLite-Callbacks-Benchmarks`: `SQLiteCallbackBenchmark`, the cost of a function, a collation and an aggregate in Smalltalk);
 - `default` loads `Core` and `Tests`.
 
 ## Dependencies
@@ -32,12 +33,14 @@ BaselineOfSQLite >> baseline: spec [
 			package: 'SQLite-Tests' with: [ spec requires: #( 'SQLite' ) ];
 			package: 'SQLite-Benchmarks' with: [ spec requires: #( 'SQLite' ) ];
 			package: 'SQLite-Callbacks' with: [ spec requires: #( 'SQLite' ) ];
-			package: 'SQLite-Callbacks-Tests' with: [ spec requires: #( 'SQLite-Callbacks' 'SQLite-Tests' ) ].
+			package: 'SQLite-Callbacks-Tests' with: [ spec requires: #( 'SQLite-Callbacks' 'SQLite-Tests' ) ];
+			package: 'SQLite-Callbacks-Benchmarks' with: [ spec requires: #( 'SQLite-Callbacks' ) ].
 		spec
 			group: 'Core' with: #( 'SQLite' );
 			group: 'Tests' with: #( 'SQLite-Tests' );
 			group: 'Benchmarks' with: #( 'SQLite-Benchmarks' );
 			group: 'Callbacks' with: #( 'SQLite-Callbacks' );
 			group: 'CallbacksTests' with: #( 'SQLite-Callbacks-Tests' );
+			group: 'CallbacksBenchmarks' with: #( 'SQLite-Callbacks-Benchmarks' );
 			group: 'default' with: #( 'Core' 'Tests' ) ]
 ]

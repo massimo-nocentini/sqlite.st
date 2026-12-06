@@ -37,7 +37,11 @@ SQLiteFunctionCallback >> setBlock: aBlock variadic: aBoolean callbacks: aCallba
 SQLiteFunctionCallback >> valueWithArguments: anArray [
 	"The value of the function for the arguments of SQLite's request"
 
-	^ callbacks resultOf: (variadic
-			   ifTrue: [ block value: anArray ]
-			   ifFalse: [ block valueWithArguments: anArray ])
+	| answer |
+	answer := variadic
+		          ifTrue: [ block value: anArray ]
+		          ifFalse: [ block valueWithArguments: anArray ].
+	"the common answers as they are (resultOf:'s first test)"
+	(answer isInteger or: [ answer isNil ]) ifTrue: [ ^ answer ].
+	^ callbacks resultOf: answer
 ]
