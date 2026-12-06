@@ -772,6 +772,29 @@ SQLiteCallbackTest >> testResumeOfAnOuterOperationIsRefused [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testQuitWithAnOperationNotSentYet [
+	"At quit, a connection whose process holds its Mutex with an operation started but not sent yet (id 0: stopped as in the OutOfMemory of makeRoom:, simulated here) is closed at once, without waiting busyTimeout for the Mutex (agy u6 N3: 5 s, and the connection left open)"
+
+	| connection entered process start |
+	connection := self open: 'held0.db'.
+	connection createFunction: 'f' arguments: 1 do: [ :x | x ].
+	entered := Semaphore new.
+	process := [
+	           connection critical: [
+		           (connection callbacks instVarNamed: #running) addLast: connection callbacks newOperation -> nil.
+		           entered signal.
+		           Semaphore new wait ] ] forkAt: Processor userBackgroundPriority.
+	self wait: entered.
+	process suspend.
+	start := Time millisecondClockValue.
+	connection closeAtQuit.
+	self assert: Time millisecondClockValue - start < 1000.
+	self deny: connection isOpen.
+	process terminate.
+	self assertNoLiveOperation
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testReopenFromABlockRefused [
 	"reopen from a block of the connection is refused (SQLiteMisuse) and changes nothing: the statement of the block ends normally with its operation, and the close afterwards closes the one C connection (no leak: the plugin's live connections drop back, the WAL files go)"
 

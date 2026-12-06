@@ -206,6 +206,13 @@ SQLiteCallbacks >> hasAuthorizer [
 ]
 
 { #category : 'testing' }
+SQLiteCallbacks >> hasOperations [
+	"Whether an operation of the kit was started on my connection and has not returned (live, or not sent yet: its process holds the connection's Mutex)"
+
+	^ running notEmpty
+]
+
+{ #category : 'testing' }
 SQLiteCallbacks >> hasRunningOperations [
 	"Whether an operation of the kit runs on my connection now (in this session, not closed)"
 

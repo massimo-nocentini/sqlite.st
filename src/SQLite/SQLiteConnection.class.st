@@ -219,9 +219,9 @@ SQLiteConnection >> close [
 
 { #category : 'lifecycle' }
 SQLiteConnection >> closeAtQuit [
-	"Close me as the image quits (SQLiteRegistry closeAll).  When a block of mine is running (the group Callbacks: its process may be stopped in a debugger and hold my Mutex), abort its operations first and do not wait for my Mutex, whose owner will not run again: the plugin can then close me, and a clean close checkpoints a WAL"
+	"Close me as the image quits (SQLiteRegistry closeAll).  When an operation of my blocks was started (the group Callbacks: its process may be stopped in a debugger and hold my Mutex, inside a block or before its first request, as in the OutOfMemory of CallbackKitOperation>>#makeRoom:), abort the live ones first and do not wait for my Mutex, whose owner will not run again: the plugin can then close me, and a clean close checkpoints a WAL"
 
-	(callbacks notNil and: [ callbacks hasRunningOperations ]) ifFalse: [ ^ self close ].
+	(callbacks notNil and: [ callbacks hasOperations ]) ifFalse: [ ^ self close ].
 	callbacks closeOperations.
 	handle ifNotNil: [
 		self closeHandle.
