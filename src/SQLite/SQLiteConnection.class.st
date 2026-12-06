@@ -11,7 +11,8 @@ I am a connection to an SQLite database: a file, or memory (`SQLite open:`, `SQL
 - images: `serialize`, `serialize:` (a ByteArray of a schema), `deserialize:`, `deserialize:readOnly:` (replace `main` by a database image), `exportBytes` (a ByteArray of `main` through a backup into a temporary file: the export that scales on WebAssembly), `backupTo:`, `backupTo:progress:`, `backupTo:schema:from:` (a whole backup into another connection, holding both connections), `newBackupTo:`, `newBackupTo:do:` (a `SQLiteBackup` stepped by the caller);
 - blobs: `blobOn:column:row:`, `blobOn:column:row:writable:`, `blobOn:column:row:do:`, `blobOn:column:row:writable:do:` (a `SQLiteBlob`, SQLite's incremental I/O on one value);
 - sessions: `newSession`, `newSessionOn:`, `newSessionDo:` (a `SQLiteSession` recording changes), `trackChangesDuring:` (the `SQLiteChangeset` of what a block did), `apply:`, `apply:policy:` (apply a changeset with a `SQLiteConflictPolicy`);
-- lifecycle: `close`, `isOpen`, `reopen`, `critical:`.
+- lifecycle: `close`, `isOpen`, `reopen`, `critical:`;
+- the image's blocks inside SQLite (the group `Callbacks`, package `SQLite-Callbacks`, which needs the callback kit of vm-plugins-primitives.st): `createFunction:arguments:do:`, `createAggregate:arguments:init:step:final:`, `createCollation:do:`, `authorizer:`, `progressEvery:do:` and the others of `SQLiteCallbacks`. Without them (`callbacks` is nil) my statements run as they always did.
 
 A path is a String (relative to the working directory, resolved at the first open and kept), a FileReference or a FileLocator of the disk, or `':memory:'`, `''` or a `file:` URI.
 
@@ -61,7 +62,8 @@ Class {
 		'closeReason',
 		'temporaryFile',
 		'temporaryDeleted',
-		'resolvedPath'
+		'resolvedPath',
+		'callbacks'
 	],
 	#category : 'SQLite-Core',
 	#package : 'SQLite',
@@ -111,7 +113,9 @@ SQLiteConnection >> applySettings [
 		((SQLitePrimitives limitNames at: i) ~= #attached and: [ value notNil ]) ifTrue: [
 			self primSetLimit: i - 1 value: (value min: SmallInteger maxVal) ] ].
 	settings keysAndValuesDo: [ :key :setting | setting first = #config ifTrue: [ self primDbConfig: setting second value: setting third ] ].
-	settings at: #attached ifPresent: [ :setting | self primSetLimit: setting second value: setting third ]
+	settings at: #attached ifPresent: [ :setting | self primSetLimit: setting second value: setting third ].
+	"the image's blocks, at a reopen (the group Callbacks)"
+	callbacks ifNotNil: [ :blocks | blocks registerAgain ]
 ]
 
 { #category : 'values' }
@@ -194,12 +198,33 @@ SQLiteConnection >> checkUsable [
 		^ SQLiteClosed signalReason: #restart ]
 ]
 
+{ #category : 'callbacks' }
+SQLiteConnection >> callbacks [
+	"The blocks of the image that SQLite calls on me (a SQLiteCallbacks of the group Callbacks), or nil: then my statements run as if the callback kit did not exist"
+
+	^ callbacks
+]
+
 { #category : 'lifecycle' }
 SQLiteConnection >> close [
-	"Close me now, with my statements, blobs, backups and sessions in the plugin (and delete my file when SQLite fromBytes: made it); closing twice does nothing"
+	"Close me now, with my statements, blobs, backups and sessions in the plugin (and delete my file when SQLite fromBytes: made it); closing twice does nothing.  A block of mine that SQLite runs cannot close me (SQLiteMisuse)"
 
 	handle ifNotNil: [
-		self critical: [ self closeHandle ].
+		self critical: [
+			callbacks ifNotNil: [ :blocks | blocks checkNotRunning: 'close the connection' ].
+			self closeHandle ].
+		SQLiteRegistry remove: self ].
+	self deleteTemporaryFile
+]
+
+{ #category : 'lifecycle' }
+SQLiteConnection >> closeAtQuit [
+	"Close me as the image quits (SQLiteRegistry closeAll).  When a block of mine is running (the group Callbacks: its process may be stopped in a debugger and hold my Mutex), abort its operations first and do not wait for my Mutex, whose owner will not run again: the plugin can then close me, and a clean close checkpoints a WAL"
+
+	(callbacks notNil and: [ callbacks hasRunningOperations ]) ifFalse: [ ^ self close ].
+	callbacks closeOperations.
+	handle ifNotNil: [
+		self closeHandle.
 		SQLiteRegistry remove: self ].
 	self deleteTemporaryFile
 ]
@@ -649,13 +674,16 @@ SQLiteConnection >> prepare: text from: offset info: info sql: sql ifError: aBlo
 
 	| answer start error |
 	[
-	answer := SQLitePrimitives
-		          primPrepare: handle
-		          sql: text
-		          from: offset
-		          flags: 0
-		          timeout: (limits timeout ifNil: [ 0 ])
-		          info: info.
+	answer := callbacks
+		          ifNil: [
+			          SQLitePrimitives
+				          primPrepare: handle
+				          sql: text
+				          from: offset
+				          flags: 0
+				          timeout: (limits timeout ifNil: [ 0 ])
+				          info: info ]
+		          ifNotNil: [ :blocks | blocks prepare: text from: offset timeout: (limits timeout ifNil: [ 0 ]) info: info ].
 	answer sqliteFailed ifTrue: [ ^ answer signal ].
 	(answer between: 1 and: 16rFFFFFFFF) and: [
 		(answer bitAnd: 255) = 5 and: [ self waitBusySince: (start ifNil: [ start := Time millisecondClockValue ]) ] ] ]

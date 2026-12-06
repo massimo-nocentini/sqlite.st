@@ -22,10 +22,10 @@ SQLiteRegistry class >> add: aConnection [
 
 { #category : 'registry' }
 SQLiteRegistry class >> closeAll [
-	"Close every open connection (at quit); errors are ignored, so that the image quits"
+	"Close every open connection (at quit); errors are ignored, so that the image quits.  A connection whose block runs (stopped in a debugger) has its operations aborted first (SQLiteConnection>>#closeAtQuit)"
 
 	self connections do: [ :each |
-		[ each close ]
+		[ each closeAtQuit ]
 			on: Error
 			do: [ :error | error return: nil ] ]
 ]

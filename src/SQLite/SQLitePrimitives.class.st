@@ -10,6 +10,8 @@ The 34 primitives:
 - sessions and changesets: `primSessionCreate:schema:`, `primSessionAttach:table:`, `primSessionConfig:enable:indirect:`, `primSessionChangeset:patchset:`, `primChangesetInvert:`, `primChangesetCombine:patchset:`, `primChangesetDecode:wide:`, `primChangesetApply:changeset:tables:policy:flags:limits:log:header:`;
 - text: `primUtf8Encode:`, `primUtf8Count:from:to:`.
 
+The group `Callbacks` (package `SQLite-Callbacks`) adds the six of the image's blocks: `primCreateFunction:name:arguments:flags:kind:tag:`, `primCreateCollation:name:tag:`, `primSetAuthorizer:tag:`, `primSetProgress:period:tag:` and the callback kit's `primCallbackClose:` and `primCallbackInfo`, and the sends of `primitivePrepare` and `primitiveStep` with an operation of the kit (`primPrepare:sql:from:flags:timeout:info:op:`, `primStep:into:max:limits:header:wide:op:`).
+
 A failed primitive answers a `SQLiteFailure` (its error code); without the module `primInfo` answers nil. SQLite's result codes and the plugin's statuses (negative SmallIntegers: `-1` timeout, `-2` need a GC, `-3` table full, `-4` bad value, `-5` bad UTF-8, `-7` backup destination, `-8` columns changed, `-9` reserved (there is no user interrupt: only a timeout stops a step), `-10` stale cursor, `-99` a bug of the plugin) are answers, never failures: a failure is a bug of the caller, or a stale handle (`#'not found'`).
 
 Connections, statements, blobs, backups and sessions are handles: SmallIntegers of at least 2 raisedTo: 56 (`isHandle:`).

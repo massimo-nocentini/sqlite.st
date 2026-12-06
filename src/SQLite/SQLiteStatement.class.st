@@ -33,7 +33,8 @@ Class {
 		'isRegistered',
 		'closeReason',
 		'returningWrite',
-		'ownText'
+		'ownText',
+		'accumulators'
 	],
 	#category : 'SQLite-Core',
 	#package : 'SQLite',
@@ -361,13 +362,16 @@ SQLiteStatement >> fetch: maxRows execution: startExecution collect: aBoolean [
 	words := self limitsWordsExecution: startExecution.
 	values := Array new: maxRows * columnCount.
 	header := WordArray new: 10.
-	answer := SQLitePrimitives
-		          primStep: handle
-		          into: values
-		          max: maxRows
-		          limits: words
-		          header: header
-		          wide: WideString new.
+	answer := connection callbacks
+		          ifNil: [
+			          SQLitePrimitives
+				          primStep: handle
+				          into: values
+				          max: maxRows
+				          limits: words
+				          header: header
+				          wide: WideString new ]
+		          ifNotNil: [ :blocks | blocks step: self into: values max: maxRows limits: words header: header ].
 	answer sqliteFailed ifTrue: [ ^ answer signal ].
 	elapsedUs := elapsedUs + (header at: 3).
 	rows ifNotNil: [ self add: (header at: 1) rowsOf: values to: rows ].
@@ -508,6 +512,7 @@ SQLiteStatement >> markClosed: aSymbol [
 	handle := nil.
 	closeReason := aSymbol.
 	isRunning := false.
+	accumulators := nil.
 	isRegistered ifTrue: [ FinalizationRegistry default remove: self ifAbsent: [ nil ] ]
 ]
 
@@ -532,8 +537,11 @@ SQLiteStatement >> newCursorReturningTo: aCacheOrSymbol [
 
 { #category : 'private' }
 SQLiteStatement >> newExecution [
+	"A new execution starts: the time is counted again, and the accumulators of the aggregates in Smalltalk of the last one are dropped (the group Callbacks)"
+
 	elapsedUs := 0.
-	isRunning := false
+	isRunning := false.
+	accumulators := nil
 ]
 
 { #category : 'info' }
@@ -660,6 +668,7 @@ SQLiteStatement >> release [
 
 	| h |
 	h := handle ifNil: [ ^ self ].
+	connection callbacks ifNotNil: [ :blocks | blocks checkNotStepping: self ].
 	cursor ifNotNil: [ :live | live markClosed ].
 	cursor := nil.
 	self markClosed: #closed.

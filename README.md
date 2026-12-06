@@ -18,7 +18,18 @@ Metacello new
 	load.
 ```
 
-or `repository: 'tonel:///path/to/sqlite.st/src'` for a local clone. The groups are `Core` (the package `SQLite`), `Tests` (`SQLite-Tests`), `Benchmarks` (`SQLite-Benchmarks`, not loaded by default) and `default` (`Core` and `Tests`). There is no dependency.
+or `repository: 'tonel:///path/to/sqlite.st/src'` for a local clone. The groups are `Core` (the package `SQLite`), `Tests` (`SQLite-Tests`), `Benchmarks` (`SQLite-Benchmarks`, not loaded by default), `Callbacks` (`SQLite-Callbacks`: functions, aggregates, collations, an authorizer and a progress block in Smalltalk, below; not loaded by default), `CallbacksTests` (`SQLite-Callbacks-Tests`) and `default` (`Core` and `Tests`). There is no dependency, but for `Callbacks`, which needs the image's half of the VM's callback kit already in the image: the group `Callbacks` of [vm-plugins-primitives.st](https://github.com/massimo-nocentini/vm-plugins-primitives.st) (the package `CallbackKit`, in the batteries image), loaded first:
+
+```smalltalk
+Metacello new
+	baseline: 'VMPluginsPrimitives';
+	repository: 'github://massimo-nocentini/vm-plugins-primitives.st:master/src';
+	load: #( 'Callbacks' ).
+Metacello new
+	baseline: 'SQLite';
+	repository: 'github://massimo-nocentini/sqlite.st:master/src';
+	load: #( 'Core' 'Callbacks' ).
+```
 
 ## A first session
 
@@ -121,7 +132,33 @@ An apply runs in C, bounded by the connection's timeout (a cut apply leaves noth
 
 ## Extensions
 
-The plugin's SQLite has FTS5 (with the `porter`, `unicode61`, `ascii` and `trigram` tokenizers, `bm25`, `highlight`, `snippet`), R*Tree, the math functions (`sqrt`, `pow`, `log10`, `pi`, ...) and JSON (`json_extract`, `->`, `->>`, `json_each`, JSONB). Custom functions, collations, tokenizers and virtual tables written in Smalltalk are not possible: nothing calls back into the image.
+The plugin's SQLite has FTS5 (with the `porter`, `unicode61`, `ascii` and `trigram` tokenizers, `bm25`, `highlight`, `snippet`), R*Tree, the math functions (`sqrt`, `pow`, `log10`, `pi`, ...) and JSON (`json_extract`, `->`, `->>`, `json_each`, JSONB). Functions, aggregates, window functions, collations, an authorizer and a progress block can be written in Smalltalk (the group `Callbacks`, next section); tokenizers, virtual tables and hooks cannot.
+
+## Blocks inside SQLite (the group `Callbacks`)
+
+```smalltalk
+db createFunction: 'twice' arguments: 1 do: [ :x | x * 2 ].
+db valueOf: 'SELECT twice(21)'.                                             "42"
+db createFunction: 'slug' arguments: 1 flags: #( #deterministic #innocuous ) do: [ :s | s asLowercase copyReplaceAll: ' ' with: '-' ].
+db createAggregate: 'product' arguments: 1 init: 1 step: [ :p :x | p * x ] final: [ :p | p ].
+db createAggregate: 'wsum' arguments: 1 init: 0 step: [ :s :x | s + x ] inverse: [ :s :x | s - x ] value: [ :s | s ] final: [ :s | s ].
+db rowsOf: 'SELECT x, wsum(x) OVER (ORDER BY x ROWS 2 PRECEDING) FROM t'.
+db createCollation: 'reversed' do: [ :a :b | (a reversed compare: b reversed) - 2 ].
+db authorizer: [ :action :table :column | (action = #read and: [ column = 'password' ]) ifTrue: [ #ignore ] ifFalse: [ #ok ] ].
+db progressEvery: 100 milliSeconds do: [ :spent | spent < 5 seconds ].   "false stops the statement: SQLiteInterrupted"
+db removeFunction: 'twice' arguments: 1.
+```
+
+SQLite runs the blocks through the callback kit of the VM (pharo-vm, `docs/CallbackKit.md`): once a connection has a block, each prepare and each batch of its statements runs on a C stack of its own, and when SQLite calls a block the plugin returns to the image, which evaluates the block **in the process that runs the statement** and sends the answer back. So a block's exception reaches the caller as it is (its handlers, the debugger on the real stack, Proceed returning into the block); when the caller unwinds (an error handled outside, a non-local return, `terminate`) the statement is abandoned and reset. A block may run statements on the same connection (its Mutex, which the batch holds, is re-entrant), nested up to 64 live operations (`CallbackKitTooDeep`); another process waits for the connection (`busyTimeout`, then `SQLiteBusy` `#inUse`). The authorizer and the progress block may not use their connection (`SQLiteMisuse`, SQLite's rule), and no block may close its connection or release, reset or run the statement it runs in.
+
+- **Values**: the arguments are nil, Integers, Floats, Strings (as the rows, in the connection's text mode) and ByteArrays; an answer is taken as a parameter is bound (dates and times as ISO text, `SQLiteUtf8`, the connection's converters; Booleans as 1 and 0).
+- **Untrusted schemas**: a function is `SQLITE_DIRECTONLY` (views, triggers, CHECK constraints and indexes cannot call it) unless it is `#innocuous`; `#deterministic` lets SQLite use it in an index.
+- **Aggregates**: `init:` is a value or a block evaluated once per group (for a mutable accumulator); `step:` and `inverse:` answer the new accumulator; the accumulators live with the statement's execution, so a window's accumulator spans batches.
+- **When**: functions, collations, the authorizer and the progress block run when a batch is fetched, up to a batch of rows ahead of the rows read: when a block's error unwinds past a cursor, the rows of that batch are dropped with it, and a handler inside the per-row block cannot see a function's error for a later row. Use `db currentLimits rowsPerBatch: 1` for row-exact effects.
+- **Time**: a timeout counts SQLite's time only (the blocks' time is left out); the time slice that ends a batch counts wall time. The progress block runs at most once per its period of SQLite's time.
+- **Collations** cannot fail in SQLite: when the block fails, its error reaches the caller, the comparisons left answer 0 and the statement is stopped (inside the sorter of an `ORDER BY` by `sqlite3_interrupt`, which stops every running statement of the connection), and a transaction in which it wrote cannot commit. Sorting the rows of a plain `ORDER BY` in the image (TimSort) is faster than a collation; collations are for where SQL needs them (indexes, `GROUP BY`, `DISTINCT`, joins, comparisons).
+- **Quit and restart**: quitting the image aborts the pending operations of a connection whose process is stopped in a block (in a debugger) and closes it, so a WAL is checkpointed; `reopen` registers the blocks again.
+- **Where**: natively (Linux, macOS, Windows; x86-64 and AArch64). The WebAssembly VMs, hosts with shadow stacks (CET, GCS) and a VM whose plugin has no kit have no backend: every registration signals `CallbackKitUnavailable`, and the connection works as without the group.
 
 ## Blocking, time slices and timeouts
 
@@ -166,6 +203,8 @@ When SQLite rolls back the transaction of a `transaction:` block by itself (a ti
 The plugin is built into the WebAssembly VMs. On the node VM files are the host's (no fsync, no locks between processes: one process per database file, or `SQLite open: path options: #(#dotfileLocks)`). On the web VM files live in memory and are stored with the image: a COMMIT is durable only at the next image save (`SQLite persistence` is `#onImageSave`), so keep the default journal and export with `exportBytes`. There is no default timeout anywhere: on the web VM a Stop pressed during a step that does not end within about 3 s replaces the worker and loses the unsaved changes, so set one there (`db timeout: 2 seconds`) for long or untrusted queries.
 
 ## Tests
+
+`SQLite-Callbacks-Tests`: `SQLiteCallbackTest`, 27 tests of the blocks inside SQLite (values both ways, flags, errors, aggregates with batch ends and time slices, a window over batches, collations and their failure, the authorizer, the progress block, nested statements, two processes, terminate, quit with a held operation, reopen, the depth of 64 operations); where the plugin cannot call back only `testUnavailable` runs.
 
 `SQLite-Tests`: 209 tests in 20 classes (open, values, statements, cursors, the failures after rows of a cursor, transactions, timeouts, busy databases, processes, the lifecycle, persistence, backups, blobs, images, sessions and changesets, the extensions, a checklist of the behaviours Pharo-SQLite3's tests check, the contract of the 34 primitives, the packages themselves, and the unavailable plugin). With the plugin all 209 pass on Pharo 12, 13, 14 and 15 (about 9 s); without it 18 pass and 191 skip themselves ("SQLitePlugin not available"). Every statement of the tests has a timeout, every wait is bounded. In pharo-vm, `plugins/SQLitePlugin/tests/run-st-tests.sh <vm-dir> <image>` loads the packages and runs them (`SQLITE_EXPECT_PLUGIN=no` for a VM without the plugin).
 

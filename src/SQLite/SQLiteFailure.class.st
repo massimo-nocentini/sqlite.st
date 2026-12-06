@@ -5,6 +5,7 @@ A primitive of the plugin fails only on misuse (wrong argument kinds or counts, 
 
 - `#'not found'`: the handle is stale (its connection was closed, `SQLite releaseAll`, or a handle of a previous session): `SQLiteClosed` with the reason `#released`;
 - `#'insufficient object memory'`: the stock `OutOfMemory` (the VM has already run the primitive again after a scavenge and after a full GC);
+- `#'inappropriate operation'`: a statement that a block of the image runs inside (the group `Callbacks`) is stepped, reset, bound or released from that block, or its connection is used from an authorizer or progress block, or released: `SQLiteMisuse`;
 - no module: `SQLiteUnavailable`.
 "
 Class {
@@ -35,6 +36,13 @@ SQLiteFailure >> ec [
 { #category : 'accessing' }
 SQLiteFailure >> ec: errorCode [
 	ec := errorCode
+]
+
+{ #category : 'testing' }
+SQLiteFailure >> isBusyWithBlock [
+	"Whether the handle is busy with an operation of the callback kit (PrimErrInappropriate, 6): a block of the image runs inside SQLite on it"
+
+	^ ec = #'inappropriate operation' or: [ ec = 6 ]
 ]
 
 { #category : 'testing' }
@@ -74,6 +82,9 @@ SQLiteFailure >> signal [
 	self isUnavailable ifTrue: [ ^ SQLitePrimitives signalUnavailable ].
 	self isNoMemory ifTrue: [ ^ OutOfMemory signal ].
 	self isNotFound ifTrue: [ ^ SQLiteClosed signalReason: #released ].
+	self isBusyWithBlock ifTrue: [
+		^ (SQLiteMisuse new setCode: 21 extendedCode: 21) signal:
+			  'the statement or the connection is busy: a block of the image that SQLite calls runs on it (it cannot be released, reset, bound or stepped from there, and an authorizer or progress block cannot use its connection)' ].
 	^ SQLiteInternalError signalFailure: ec
 ]
 

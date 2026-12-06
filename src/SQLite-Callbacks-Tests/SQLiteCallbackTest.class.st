@@ -1,0 +1,662 @@
+"
+I test the image's blocks inside SQLite (the group `Callbacks`): functions, aggregates and window functions, collations, the authorizer and the progress block, run by the plugin through the callback kit.
+
+- values of every kind both ways, variadic functions, the checks of arities, names and flags;
+- errors: a block's error reaches the caller as it is (its handler runs while the operation is still pending), a Warning resumed returns into the block, bad answers, and afterwards the statement and the connection work on;
+- `SQLITE_DIRECTONLY` (a view cannot call a function that is not #innocuous), #deterministic in an index;
+- aggregates with batch ends and time slices (GROUP BY over an index in group order, `rowsPerBatch` 7, a slice of 1 ms), a window frame whose accumulator spans batches of 7 rows, accumulators dropped at the end and at a reset;
+- collations, and a collation that fails: the error reaches the caller, a second statement of the connection runs on, a write is rolled back;
+- the authorizer `#deny` and `#ignore`, the progress block (false: `SQLiteInterrupted`); neither may use its connection;
+- nesting: a function that queries its own connection (with an aggregate inside), the timeout that excludes the image's time, a recursion of nested statements up to the kit's 64 live operations (`CallbackKitTooDeep` beyond);
+- processes: two processes on one connection (the second gets `SQLiteBusy` `#inUse`), the caller terminated inside a block, the quit with an operation held as by a debugger (`closeAtQuit`: the WAL is checkpointed);
+- `reopen` registers the blocks again; `close` and `release` from a block are refused.
+
+Where the plugin cannot call back (WebAssembly) only `testUnavailable` runs: every registration signals `CallbackKitUnavailable`, and the connection works as without the group. Every test ends with no live operation in the plugin.
+"
+Class {
+	#name : 'SQLiteCallbackTest',
+	#superclass : 'SQLiteTestCase',
+	#instVars : [
+		'db'
+	],
+	#category : 'SQLite-Callbacks-Tests',
+	#package : 'SQLite-Callbacks-Tests'
+}
+
+{ #category : 'helpers' }
+SQLiteCallbackTest >> assertNoLiveOperation [
+
+	self assert: (CallbackKit liveOperationsFor: SQLitePrimitives) equals: 0
+]
+
+{ #category : 'helpers' }
+SQLiteCallbackTest >> column: aSql [
+	"The first column of the rows of aSql, as an Array"
+
+	^ (db rowsOf: aSql) collect: [ :row | row at: 1 ]
+]
+
+{ #category : 'helpers' }
+SQLiteCallbackTest >> isKitAvailable [
+
+	^ CallbackKit isAvailableFor: SQLitePrimitives
+]
+
+{ #category : 'helpers' }
+SQLiteCallbackTest >> live [
+
+	^ CallbackKit liveOperationsFor: SQLitePrimitives
+]
+
+{ #category : 'helpers' }
+SQLiteCallbackTest >> values: aSql [
+	"The rows of aSql as Arrays"
+
+	^ (db rowsOf: aSql) collect: [ :row | row values asArray ]
+]
+
+{ #category : 'running' }
+SQLiteCallbackTest >> setUp [
+
+	super setUp.
+	self requirePlugin.
+	(self selector = #testUnavailable) = self isKitAvailable ifTrue: [
+		self skip: (self isKitAvailable
+				 ifTrue: [ 'the SQLitePlugin can call back on this VM' ]
+				 ifFalse: [ 'the SQLitePlugin cannot call back on this VM' ]) ].
+	db := self memory.
+	db execute: 'CREATE TABLE t(x INTEGER, s TEXT); INSERT INTO t VALUES (1, ''a''), (2, ''b''), (3, ''c'')'
+]
+
+{ #category : 'running' }
+SQLiteCallbackTest >> tearDown [
+
+	self isKitAvailable ifTrue: [ self assertNoLiveOperation ].
+	super tearDown
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testAccumulatorsDroppedAtAReset [
+	"A window's accumulator lives across result rows, so across batches (one row a batch here): a reset (the cursor closed early) drops it, the end of an execution too"
+
+	db createAggregate: 'wsum' arguments: 1 init: 0 step: [ :sum :x | sum + x ] inverse: [ :sum :x | sum - x ] value: [ :sum | sum ] final: [ :sum | sum ].
+	db execute: 'CREATE TABLE g(x INTEGER)'.
+	db execute: 'INSERT INTO g WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 100) SELECT i FROM c'.
+	db currentLimits rowsPerBatch: 1.
+	db prepare: 'SELECT x, wsum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM g ORDER BY x' do: [ :statement |
+		| cursor |
+		cursor := statement cursor.
+		self assert: cursor next values asArray equals: #( 1 1 ).
+		self assert: cursor next values asArray equals: #( 2 3 ).
+		self assert: cursor next values asArray equals: #( 3 5 ).
+		self assert: (statement instVarNamed: 'accumulators') size equals: 1.
+		cursor close.
+		self assert: (statement instVarNamed: 'accumulators') isNil.
+		self assert: (statement cursor upToEnd collect: [ :row | row at: 2 ]) equals: ((1 to: 100) collect: [ :x | x * 2 - 1 ]) asArray.
+		self assert: (statement instVarNamed: 'accumulators') isNil ]
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testAggregate [
+
+	db createAggregate: 'mysum' arguments: 1 init: 0 step: [ :sum :x | sum + x ] final: [ :sum | sum ].
+	db
+		createAggregate: 'gather'
+		arguments: 2
+		init: [ OrderedCollection new ]
+		step: [ :all :x :s |
+			all add: s -> x.
+			all ]
+		final: [ :all | (all collect: [ :each | each key , each value printString ]) asArray inject: '' into: [ :text :each | text , each ] ].
+	db execute: 'CREATE TABLE g(k INTEGER, x INTEGER)'.
+	db execute: 'INSERT INTO g WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3000) SELECT i % 7, i FROM c'.
+	self assert: (self values: 'SELECT k, mysum(x) FROM g GROUP BY k ORDER BY k') equals: (self values: 'SELECT k, sum(x) FROM g GROUP BY k ORDER BY k').
+	self assert: (db valueOf: 'SELECT mysum(x) FROM g WHERE x < 0') equals: 0.
+	self assert: (db valueOf: 'SELECT gather(x, s) FROM (SELECT x, s FROM t ORDER BY x)') equals: 'a1b2c3'.
+	self assert: (db valueOf: 'SELECT gather(x, s) FROM t WHERE x < 0') equals: ''
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testAggregateAcrossBatchEndsAndSlices [
+	"GROUP BY over an index in group order, 7 rows a batch and slices of 1 ms that the step's delays end: the results are sum()'s. (SQLite runs every step of a group inside the one sqlite3_step that answers the group before it, so a batch, which ends between two rows, never cuts a group: a window's accumulator does span batches, testWindowFunction)"
+
+	| sliced want got plan |
+	db execute: 'CREATE TABLE g(k INTEGER, x INTEGER); CREATE INDEX gk ON g(k)'.
+	db execute: 'INSERT INTO g WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1500) SELECT i % 30, i FROM c'.
+	plan := (db rowsOf: 'EXPLAIN QUERY PLAN SELECT k, sum(x) FROM g GROUP BY k') collect: [ :row | row at: 4 ].
+	self assert: (plan anySatisfy: [ :each | each includesSubstring: 'gk' ]) description: 'GROUP BY k runs over the index'.
+	db
+		createAggregate: 'mysum'
+		arguments: 1
+		init: 0
+		step: [ :sum :x |
+			x \\ 97 = 0 ifTrue: [ (Delay forMilliseconds: 2) wait ].
+			sum + x ]
+		final: [ :sum | sum ].
+	want := self values: 'SELECT k, sum(x) FROM g GROUP BY k'.
+	db currentLimits
+		rowsPerBatch: 7;
+		timeSlice: 1.
+	sliced := SQLite statistics at: #slicedBatches.
+	got := self values: 'SELECT k, mysum(x) FROM g GROUP BY k'.
+	self assert: got equals: want.
+	self assert: got size equals: 30.
+	self assert: (SQLite statistics at: #slicedBatches) > sliced description: 'some batches ended on the time slice'
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testArgumentsChecked [
+
+	self should: [ db createFunction: 'f' arguments: 2 do: [ :x | x ] ] raise: SQLiteArgumentError.
+	self should: [ db createFunction: 'f' arguments: 1001 do: [ :x | x ] ] raise: SQLiteArgumentError.
+	self should: [ db createFunction: 'f' arguments: 1 flags: #( #pure ) do: [ :x | x ] ] raise: SQLiteArgumentError.
+	self should: [ db createFunction: '' arguments: 1 do: [ :x | x ] ] raise: SQLiteArgumentError.
+	self should: [ db createFunction: 'instr' arguments: 2 do: [ :a :b | 0 ] ] raise: SQLiteArgumentError.
+	self should: [ db createFunction: 'replace' arguments: 3 do: [ :a :b :c | a ] ] raise: SQLiteArgumentError.
+	self should: [ db createAggregate: 'a' arguments: 1 init: 0 step: [ :x | x ] final: [ :s | s ] ] raise: SQLiteArgumentError.
+	self should: [ db createAggregate: 'a' arguments: 1 init: 0 step: [ :s :x | s ] inverse: [ :s :x | s ] value: nil final: [ :s | s ] ] raise: SQLiteArgumentError.
+	self should: [ db createCollation: 'c' do: [ :a | 0 ] ] raise: SQLiteArgumentError.
+	self should: [ db progressEvery: 0 do: [ true ] ] raise: SQLiteArgumentError.
+	self assert: db callbacks isNil.
+	"instr of 3 arguments is not the plugin's"
+	db createFunction: 'instr' arguments: 3 do: [ :a :b :c | c ].
+	self assert: (db valueOf: 'SELECT instr(''abc'', ''b''), instr(1, 2, 3)') equals: 2.
+	self assert: ((db rowsOf: 'SELECT instr(1, 2, 3)') first at: 1) equals: 3
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testAuthorizer [
+
+	| seen |
+	db execute: 'CREATE TABLE au(plain, secret); INSERT INTO au VALUES (1, 2)'.
+	seen := Set new.
+	db authorizer: [ :action :table :column |
+		seen add: action.
+		(action = #read and: [ column = 'secret' ])
+			ifTrue: [ #deny ]
+			ifFalse: [ #ok ] ].
+	self should: [ db valueOf: 'SELECT secret FROM au' ] raise: SQLiteAuth.
+	self assert: (db valueOf: 'SELECT plain FROM au') equals: 1.
+	self assert: (seen includesAll: #( #select #read )).
+	db authorizer: [ :action :table :column :database :trigger |
+		(action = #read and: [ column = 'secret' ])
+			ifTrue: [ #ignore ]
+			ifFalse: [ #ok ] ].
+	self assert: (db valueOf: 'SELECT secret FROM au') isNil.
+	self assert: (db valueOf: 'SELECT plain FROM au') equals: 1.
+	db authorizer: [ :action | action = #insert ifTrue: [ #deny ] ifFalse: [ #ok ] ].
+	self should: [ db execute: 'INSERT INTO au VALUES (3, 4)' ] raise: SQLiteAuth.
+	db authorizer: [ :action | 42 ].
+	self should: [ db valueOf: 'SELECT 1' ] raise: SQLiteAuth.
+	db authorizer: nil.
+	self assert: db callbacks isNil.
+	self assert: (db valueOf: 'SELECT secret FROM au') equals: 2
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testAuthorizerAndProgressCannotUseTheirConnection [
+
+	| inside |
+	db authorizer: [ :action |
+		inside ifNil: [ inside := [ db valueOf: 'SELECT 1' ] on: SQLiteError do: [ :e | e class ] ].
+		#ok ].
+	self assert: (db valueOf: 'SELECT x FROM t WHERE x = 2') equals: 2.
+	self assert: inside equals: SQLiteMisuse.
+	db authorizer: nil.
+	inside := nil.
+	db progressEvery: 1 do: [
+		inside ifNil: [ inside := [ db valueOf: 'SELECT 1' ] on: SQLiteError do: [ :e | e class ] ].
+		true ].
+	db valueOf: 'WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3000000) SELECT count(*) FROM c'.
+	self assert: inside equals: SQLiteMisuse
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testBackend [
+
+	| info |
+	self assert: (CallbackKit backendFor: SQLitePrimitives) equals: #coroutine.
+	info := CallbackKit infoFor: SQLitePrimitives.
+	self assert: (info at: #backend) equals: #coroutine.
+	self assert: (info at: #maxLive) equals: 64.
+	self assert: ((info at: #stacks) collect: [ :each | each key ]) asSet equals: #( 'SQLite step' 'SQLite prepare' ) asSet.
+	self assert: ((info at: #stacks) allSatisfy: [ :each | each value = 4194304 ]).
+	"a connection without blocks runs without the kit"
+	self assert: db callbacks isNil
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testBadAnswers [
+
+	db createFunction: 'bad' arguments: 1 do: [ :i | { Object new. 2 raisedTo: 70. Float nan. 'ok' } at: i ].
+	self should: [ db valueOf: 'SELECT bad(1)' ] raise: SQLiteArgumentError.
+	self should: [ db valueOf: 'SELECT bad(2)' ] raise: CallbackKitBadAnswer.
+	self should: [ db valueOf: 'SELECT bad(3)' ] raise: SQLiteArgumentError.
+	self assertNoLiveOperation.
+	self assert: (db valueOf: 'SELECT bad(4)') equals: 'ok'.
+	db createCollation: 'boolean' do: [ :a :b | a < b ].
+	self should: [ db rowsOf: 'SELECT s FROM t ORDER BY s COLLATE boolean' ] raise: CallbackKitBadAnswer.
+	self assertNoLiveOperation.
+	self assert: (self column: 'SELECT s FROM t ORDER BY s') equals: #( 'a' 'b' 'c' )
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testCloseAndReleaseFromABlockRefused [
+
+	| statement errors |
+	errors := OrderedCollection new.
+	db createFunction: 'probe' arguments: 1 do: [ :x |
+		x = 2 ifTrue: [
+			errors add: ([ db close ] on: SQLiteError do: [ :e | e class ]).
+			errors add: ([ statement release ] on: SQLiteError do: [ :e | e class ]).
+			errors add: ([ statement reset ] on: SQLiteError do: [ :e | e class ]).
+			errors add: ([ statement execute ] on: SQLiteError do: [ :e | e class ]) ].
+		x ].
+	statement := db prepare: 'SELECT probe(x) FROM t'.
+	[
+	self assert: (statement cursor upToEnd collect: [ :row | row at: 1 ]) equals: #( 1 2 3 ).
+	self assert: errors asArray equals: { SQLiteMisuse. SQLiteMisuse. SQLiteMisuse. SQLiteMisuse }.
+	self assert: db isOpen.
+	self assert: (statement cursor upToEnd collect: [ :row | row at: 1 ]) equals: #( 1 2 3 ) ] ensure: [ statement release ]
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testCollation [
+
+	| words want |
+	db createCollation: 'reversed' do: [ :a :b |
+		a reversed = b reversed
+			ifTrue: [ 0 ]
+			ifFalse: [
+				a reversed < b reversed
+					ifTrue: [ -1 ]
+					ifFalse: [ 1 ] ] ].
+	db createCollation: 'NoCase2' do: [ :a :b | (a asLowercase compare: b asLowercase) - 2 ].
+	db execute: 'CREATE TABLE c(s TEXT)'.
+	db execute: 'INSERT INTO c WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT hex(randomblob(3)) FROM n'.
+	words := self column: 'SELECT s FROM c ORDER BY s COLLATE reversed'.
+	want := (words asSortedCollection: [ :a :b | a reversed <= b reversed ]) asArray.
+	self assert: words equals: want.
+	db execute: 'CREATE TABLE w(s TEXT); INSERT INTO w VALUES (''Abc''), (''aBC''), (''abd'')'.
+	self assert: (db valueOf: 'SELECT count(DISTINCT s COLLATE nocase2) FROM w') equals: 2.
+	"in an index"
+	db execute: 'CREATE INDEX cr ON c(s COLLATE reversed)'.
+	self assert: (self column: 'SELECT s FROM c INDEXED BY cr ORDER BY s COLLATE reversed') equals: ((self column: 'SELECT s FROM c') asSortedCollection: [ :a :b | a reversed <= b reversed ]) asArray.
+	self assert: (db valueOf: 'PRAGMA integrity_check') equals: 'ok'
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testCollationErrorAfterTheStep [
+	"A collation cannot fail in SQLite: the block's error reaches the caller, the comparisons left answer 0 without asking it, the statement is stopped by the progress handler while a second statement of the connection runs on, and a write is rolled back"
+
+	| calls failing other caught |
+	calls := 0.
+	failing := true.
+	db createCollation: 'fragile' do: [ :a :b |
+		calls := calls + 1.
+		(failing and: [ calls = 5 ]) ifTrue: [ 1 / 0 ].
+		a size - b size ].
+	db execute: 'CREATE TABLE big(s TEXT)'.
+	db execute: 'INSERT INTO big WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 30000) SELECT hex(randomblob(4)) FROM c'.
+	db currentLimits rowsPerBatch: 1.
+	other := db query: 'SELECT x FROM t ORDER BY x'.
+	self assert: (other next at: 1) equals: 1.
+	caught := [
+	          db valueOf: 'SELECT count(*) FROM big WHERE s > ''M'' COLLATE fragile'.
+	          nil ]
+		          on: ZeroDivide
+		          do: [ :e | e class ].
+	self assert: caught equals: ZeroDivide.
+	self assert: calls equals: 5.
+	self assertNoLiveOperation.
+	self assert: (other upToEnd collect: [ :row | row at: 1 ]) equals: #( 2 3 ).
+	"the statement runs again"
+	failing := false.
+	self assert: (db valueOf: 'SELECT count(*) FROM big WHERE s > ''M'' COLLATE fragile') equals: 30000.
+	"a write that the collation's error stops leaves nothing behind"
+	db execute: 'CREATE TABLE ci(s TEXT); CREATE INDEX cii ON ci(s COLLATE fragile)'.
+	calls := 0.
+	failing := true.
+	caught := [
+	          db transaction: [ 1 to: 50 do: [ :i | db execute: 'INSERT INTO ci VALUES (?)' with: { i printString } ] ].
+	          nil ]
+		          on: ZeroDivide
+		          do: [ :e | e class ].
+	self assert: caught equals: ZeroDivide.
+	failing := false.
+	self assert: (db valueOf: 'SELECT count(*) FROM ci') equals: 0.
+	self assert: (db valueOf: 'PRAGMA integrity_check') equals: 'ok'.
+	self deny: db isInTransaction
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testDirectOnlyAndInnocuous [
+
+	db createFunction: 'twice' arguments: 1 do: [ :x | x * 2 ].
+	db execute: 'CREATE VIEW v2 AS SELECT twice(x) AS y FROM t'.
+	self assert: (self column: 'SELECT twice(x) FROM t ORDER BY x') equals: #( 2 4 6 ).
+	self should: [ db rowsOf: 'SELECT y FROM v2' ] raise: SQLiteError.
+	db createFunction: 'twice' arguments: 1 flags: #( #innocuous ) do: [ :x | x * 2 ].
+	self assert: (self column: 'SELECT y FROM v2 ORDER BY y') equals: #( 2 4 6 ).
+	"an index expression takes only a deterministic function"
+	self should: [ db execute: 'CREATE INDEX tt ON t(twice(x))' ] raise: SQLiteError.
+	db createFunction: 'twice' arguments: 1 flags: #( #innocuous #deterministic ) do: [ :x | x * 2 ].
+	db execute: 'CREATE INDEX tt ON t(twice(x))'.
+	self assert: (db valueOf: 'SELECT x FROM t WHERE twice(x) = 4') equals: 2.
+	self assert: (db valueOf: 'PRAGMA integrity_check') equals: 'ok'
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testErrorInAFunctionReachesTheCaller [
+
+	| caught liveInHandler |
+	db createFunction: 'boom' arguments: 1 do: [ :x |
+		x = 2 ifTrue: [ 1 / 0 ].
+		x ].
+	caught := [
+	          db rowsOf: 'SELECT boom(x) FROM t'.
+	          nil ]
+		          on: ZeroDivide
+		          do: [ :e |
+			          "the handler runs before the unwind: the operation is still pending, the block's frames are on the stack"
+			          liveInHandler := self live.
+			          e return: e ].
+	self assert: caught class equals: ZeroDivide.
+	self assert: liveInHandler equals: 1.
+	self assertNoLiveOperation.
+	"the statement (from the cache) and the connection work on"
+	self assert: (self column: 'SELECT boom(x) FROM t WHERE x <> 2 ORDER BY x') equals: #( 1 3 ).
+	self should: [ db rowsOf: 'SELECT boom(x) FROM t' ] raise: ZeroDivide.
+	self assert: (db valueOf: 'SELECT count(*) FROM t') equals: 3
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testFunctionQueriesItsConnection [
+
+	db createAggregate: 'mysum' arguments: 1 init: 0 step: [ :sum :x | sum + x ] final: [ :sum | sum ].
+	db createFunction: 'lookup' arguments: 1 do: [ :x | db valueOf: 'SELECT s FROM t WHERE x = ?' with: { x } ].
+	db createFunction: 'upTo' arguments: 1 do: [ :x | db valueOf: 'SELECT mysum(x) FROM t WHERE x <= ?' with: { x } ].
+	self assert: (self values: 'SELECT x, lookup(x), upTo(x) FROM t ORDER BY x') equals: #( #( 1 'a' 1 ) #( 2 'b' 3 ) #( 3 'c' 6 ) ).
+	"the outer aggregate's accumulators and the inner ones' are apart"
+	self assert: (db valueOf: 'SELECT mysum(upTo(x)) FROM t') equals: 10.
+	db execute: 'CREATE TABLE log(x)'.
+	db createFunction: 'logged' arguments: 1 do: [ :x |
+		db execute: 'INSERT INTO log VALUES (?)' with: { x }.
+		x ].
+	self assert: (self column: 'SELECT logged(x) FROM t ORDER BY x') equals: #( 1 2 3 ).
+	self assert: (self column: 'SELECT x FROM log ORDER BY x') equals: #( 1 2 3 )
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testManyCallsWithScavenges [
+
+	| before rows |
+	db createFunction: 'churn' arguments: 1 do: [ :x |
+		(1 to: 100) collect: [ :i | Array new: 4 ].
+		x * 2 ].
+	db execute: 'CREATE TABLE n(x INTEGER)'.
+	db execute: 'INSERT INTO n WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 30000) SELECT i FROM c'.
+	before := Smalltalk vm parameterAt: 9.
+	rows := self column: 'SELECT churn(x) FROM n ORDER BY x'.
+	self assert: rows equals: ((1 to: 30000) collect: [ :i | 2 * i ]) asArray.
+	self assert: (Smalltalk vm parameterAt: 9) > before description: 'scavenges ran in the blocks'
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testNestingDepth [
+	"A function that runs itself through a nested statement: each level is an operation of its own (a C stack of 4 MiB); beyond the kit's 64 live operations, CallbackKitTooDeep"
+
+	db createFunction: 'depth' arguments: 1 do: [ :n |
+		n = 0
+			ifTrue: [ 0 ]
+			ifFalse: [ 1 + (db valueOf: 'SELECT depth(?)' with: { n - 1 }) ] ].
+	self assert: (db valueOf: 'SELECT depth(20)') equals: 20.
+	self should: [ db valueOf: 'SELECT depth(100)' ] raise: CallbackKitTooDeep.
+	self assertNoLiveOperation.
+	self assert: (db valueOf: 'SELECT depth(3)') equals: 3
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testProgress [
+
+	| calls elapsed sql |
+	sql := 'WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 2000000) SELECT count(*) FROM c'.
+	calls := 0.
+	db progressEvery: 5 milliSeconds do: [ :spent |
+		calls := calls + 1.
+		elapsed := spent.
+		true ].
+	self assert: (db valueOf: sql) equals: 2000000.
+	self assert: calls > 2.
+	self assert: elapsed > 5 milliSeconds.
+	calls := 0.
+	db progressEvery: 5 do: [ :spent |
+		calls := calls + 1.
+		spent < 15 milliSeconds ].
+	self should: [ db valueOf: sql ] raise: SQLiteInterrupted withExceptionDo: [ :e | self assert: e reason equals: #other ].
+	self assert: calls >= 3.
+	db progressEvery: 5 do: [ nil ].
+	self assert: (db valueOf: sql) equals: 2000000.
+	db progressEvery: 5 do: nil.
+	self assert: db callbacks isNil
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testQuitWithAnOperationHeldAsByADebugger [
+	"At quit (SQLiteRegistry closeAll), a connection whose process is stopped inside a block is closed: its operation is aborted first, without waiting for its Mutex, and the clean close checkpoints the WAL"
+
+	| file connection entered process |
+	file := self directory / 'held.db'.
+	connection := self track: (SQLite open: file).
+	connection valueOf: 'PRAGMA journal_mode=WAL'.
+	connection execute: 'CREATE TABLE w(x INTEGER)'.
+	connection execute: 'INSERT INTO w WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1000) SELECT i FROM c'.
+	self assert: (file parent / 'held.db-wal') exists.
+	entered := Semaphore new.
+	connection createFunction: 'hold' arguments: 1 do: [ :x |
+		x = 500 ifTrue: [
+			entered signal.
+			Semaphore new wait ].
+		x ].
+	process := [ connection rowsOf: 'SELECT hold(x) FROM w' ] forkAt: Processor userBackgroundPriority.
+	self wait: entered.
+	process suspend.
+	self assert: self live equals: 1.
+	connection closeAtQuit.
+	self deny: connection isOpen.
+	self assertNoLiveOperation.
+	self deny: (file parent / 'held.db-wal') exists.
+	process terminate.
+	self assert: process isTerminated.
+	SQLite open: file do: [ :again | self assert: (again valueOf: 'SELECT count(*) FROM w') equals: 1000 ]
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testReopenRegistersTheBlocksAgain [
+
+	| connection denied |
+	connection := self open: 'reopen.db'.
+	connection execute: 'CREATE TABLE r(x INTEGER, s TEXT); INSERT INTO r VALUES (1, ''b''), (2, ''a'')'.
+	connection createFunction: 'twice' arguments: 1 do: [ :x | x * 2 ].
+	connection createAggregate: 'mysum' arguments: 1 init: 0 step: [ :sum :x | sum + x ] final: [ :sum | sum ].
+	connection createCollation: 'backwards' do: [ :a :b | (b compare: a) - 2 ].
+	denied := 0.
+	connection authorizer: [ :action |
+		action = #delete
+			ifTrue: [
+				denied := denied + 1.
+				#deny ]
+			ifFalse: [ #ok ] ].
+	connection close.
+	connection reopen.
+	self assert: (connection valueOf: 'SELECT twice(21)') equals: 42.
+	self assert: (connection valueOf: 'SELECT mysum(x) FROM r') equals: 3.
+	self assert: ((connection rowsOf: 'SELECT s FROM r ORDER BY s COLLATE backwards') collect: [ :row | row at: 1 ]) equals: #( 'b' 'a' ).
+	self should: [ connection execute: 'DELETE FROM r' ] raise: SQLiteAuth.
+	self assert: denied equals: 1
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testRemoveAndReplace [
+
+	db createFunction: 'f' arguments: 1 do: [ :x | x + 1 ].
+	self assert: (db valueOf: 'SELECT f(1)') equals: 2.
+	db createFunction: 'F' arguments: 1 do: [ :x | x + 10 ].
+	self assert: (db valueOf: 'SELECT f(1)') equals: 11.
+	self assert: db callbacks registry size equals: 1.
+	db createFunction: 'f' arguments: 2 do: [ :x :y | x + y ].
+	self assert: (db valueOf: 'SELECT f(1, 2)') equals: 3.
+	self assert: (db removeFunction: 'f' arguments: 1).
+	self deny: (db removeFunction: 'f' arguments: 1).
+	self should: [ db valueOf: 'SELECT f(1)' ] raise: SQLiteError.
+	self assert: (db valueOf: 'SELECT f(1, 2)') equals: 3.
+	db createCollation: 'c' do: [ :a :b | 0 ].
+	self assert: (db removeCollation: 'C').
+	self deny: (db removeCollation: 'c').
+	self should: [ db valueOf: 'SELECT ''a'' < ''b'' COLLATE c' ] raise: SQLiteError.
+	self assert: (db removeFunction: 'f' arguments: 2).
+	self assert: db callbacks isNil.
+	self assert: (db valueOf: 'SELECT abs(-1)') equals: 1
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testResumedWarningReturnsIntoTheBlock [
+
+	db createFunction: 'warn' arguments: 1 do: [ :x | (Warning signal: 'w') + x ].
+	self
+		assert: ([ self column: 'SELECT warn(x) FROM t ORDER BY x' ] on: Warning do: [ :w | w resume: 100 ])
+		equals: #( 101 102 103 )
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testTerminateTheCallerInsideABlock [
+
+	| entered process |
+	entered := Semaphore new.
+	db createFunction: 'wait' arguments: 1 do: [ :x |
+		x = 2 ifTrue: [
+			entered signal.
+			Semaphore new wait ].
+		x ].
+	process := [ db rowsOf: 'SELECT wait(x) FROM t' ] forkAt: Processor userBackgroundPriority.
+	self wait: entered.
+	self assert: self live equals: 1.
+	process terminate.
+	self assert: process isTerminated.
+	self assertNoLiveOperation.
+	"the connection is free, its statement runs again"
+	self assert: (self column: 'SELECT wait(x) FROM t WHERE x <> 2 ORDER BY x') equals: #( 1 3 ).
+	self assert: (db valueOf: 'SELECT count(*) FROM t') equals: 3
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testTimeoutExcludesTheImage [
+	"A timeout of 50 ms over three calls of a block of 30 ms each: the time of the image is not SQLite's"
+
+	db createFunction: 'slow' arguments: 1 do: [ :x |
+		(Delay forMilliseconds: 30) wait.
+		x ].
+	db timeout: 50 milliSeconds.
+	db prepare: 'SELECT slow(x) FROM t ORDER BY x' do: [ :statement |
+		self assert: (statement cursor upToEnd collect: [ :row | row at: 1 ]) equals: #( 1 2 3 ) ].
+	db createFunction: 'spin' arguments: 1 do: [ :x | x ].
+	self
+		should: [ db valueOf: 'WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 100000000) SELECT count(spin(i)) FROM c' ]
+		raise: SQLiteTimeout
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testTwoProcessesOnOneConnection [
+	"The connection's Mutex is held for the whole batch, block included: another process waits busyTimeout, then SQLiteBusy #inUse"
+
+	| entered release done result |
+	entered := Semaphore new.
+	release := Semaphore new.
+	done := Semaphore new.
+	db createFunction: 'hold' arguments: 1 do: [ :x |
+		entered signal.
+		release wait.
+		x ].
+	db busyTimeout: 200 milliSeconds.
+	[
+	result := db valueOf: 'SELECT hold(7)'.
+	done signal ] forkAt: Processor userBackgroundPriority.
+	self wait: entered.
+	self should: [ db valueOf: 'SELECT 1' ] raise: SQLiteBusy withExceptionDo: [ :e | self assert: e reason equals: #inUse ].
+	release signal.
+	self wait: done.
+	self assert: result equals: 7.
+	self assert: (db valueOf: 'SELECT 1') equals: 1
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testUnavailable [
+	"Where the plugin cannot call back (WebAssembly): every registration signals CallbackKitUnavailable, and the connection works as without the group"
+
+	self deny: (CallbackKit isAvailableFor: SQLitePrimitives).
+	self should: [ db createFunction: 'f' arguments: 1 do: [ :x | x ] ] raise: CallbackKitUnavailable.
+	self should: [ db createAggregate: 'a' arguments: 1 init: 0 step: [ :s :x | s + x ] final: [ :s | s ] ] raise: CallbackKitUnavailable.
+	self should: [ db createAggregate: 'w' arguments: 1 init: 0 step: [ :s :x | s + x ] inverse: [ :s :x | s - x ] value: [ :s | s ] final: [ :s | s ] ] raise: CallbackKitUnavailable.
+	self should: [ db createCollation: 'c' do: [ :a :b | 0 ] ] raise: CallbackKitUnavailable.
+	self should: [ db authorizer: [ :action | #ok ] ] raise: CallbackKitUnavailable.
+	self should: [ db progressEvery: 100 do: [ true ] ] raise: CallbackKitUnavailable.
+	self deny: (db removeFunction: 'f' arguments: 1).
+	self deny: (db removeCollation: 'c').
+	db authorizer: nil.
+	db progressEvery: 100 do: nil.
+	self assert: db callbacks isNil.
+	self assert: (self column: 'SELECT x FROM t ORDER BY x') equals: #( 1 2 3 ).
+	self should: [ db valueOf: 'SELECT f(1)' ] raise: SQLiteError
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testValuesBothWays [
+
+	| values echoed answers wide latin |
+	wide := String with: (Character value: 955) with: $x with: (Character value: 16r1F600).
+	latin := String with: (Character value: 233) with: $t with: (Character value: 233).
+	values := {
+		          nil. 0. -1. SmallInteger maxVal. SmallInteger maxVal + 1. (2 raisedTo: 63) - 1. (2 raisedTo: 63) negated. 1.5. -0.0. Float infinity. 1.0e300. ''. 'abc'.
+		          (String with: (Character value: 233)). wide. #[  ]. #[ 0 1 255 ] }.
+	db createFunction: 'echo' arguments: 1 do: [ :x | x ].
+	db createFunction: 'classOf' arguments: 1 do: [ :x | x class name ].
+	echoed := values collect: [ :each | db valueOf: 'SELECT echo(?)' with: { each } ].
+	self assert: echoed equals: values.
+	self assert: (echoed collect: [ :each | each class ]) equals: (values collect: [ :each | each class ]).
+	self assert: (db valueOf: 'SELECT classOf(?)' with: { 'abc' }) equals: 'ByteString'.
+	self assert: (db valueOf: 'SELECT classOf(?)' with: { #[ 1 ] }) equals: 'ByteArray'.
+	self assert: (db valueOf: 'SELECT classOf(?)' with: { 1.0 }) equals: 'SmallFloat64'.
+	answers := {
+		           true. false. #sym. (Date year: 2026 month: 12 day: 6). (SQLiteUtf8 on: latin utf8Encoded). (3 @ 4). wide asSymbol }.
+	db bindConverter: [ :point | point x printString , ',' , point y printString ] forClass: Point.
+	db createFunction: 'answer' arguments: 1 do: [ :i | answers at: i ].
+	self
+		assert: ((1 to: answers size) collect: [ :i | db valueOf: 'SELECT answer(?)' with: { i } ])
+		equals: { 1. 0. 'sym'. '2026-12-06'. latin. '3,4'. wide }.
+	"the text mode of the rows is the one of the arguments"
+	db currentLimits textMode: #utf8.
+	self assert: (db valueOf: 'SELECT classOf(?)' with: { latin }) equals: 'ByteArray' utf8Encoded.
+	db currentLimits textMode: #string.
+	"any number of arguments: one Array"
+	db createFunction: 'nargs' arguments: -1 do: [ :all | all size ].
+	self assert: (db valueOf: 'SELECT nargs(1, ''two'', NULL, 4.0)') equals: 4.
+	self assert: (db valueOf: 'SELECT nargs()') equals: 0
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testWindowFunction [
+	"A window function over a sliding frame equals SQLite's sum(); 7 rows a batch, so that the accumulator of a partition spans batches (each batch is an operation of its own)"
+
+	| frame want got |
+	db createAggregate: 'wsum' arguments: 1 init: 0 step: [ :sum :x | sum + x ] inverse: [ :sum :x | sum - x ] value: [ :sum | sum ] final: [ :sum | sum ].
+	db execute: 'CREATE TABLE w(p INTEGER, x INTEGER)'.
+	db execute: 'INSERT INTO w WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 300) SELECT i % 3, i * i FROM c'.
+	db currentLimits rowsPerBatch: 7.
+	frame := ' OVER (PARTITION BY p ORDER BY x ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM w ORDER BY p, x'.
+	want := self values: 'SELECT p, x, sum(x)' , frame.
+	got := self values: 'SELECT p, x, wsum(x)' , frame.
+	self assert: got size equals: 300.
+	self assert: got equals: want.
+	"as a plain aggregate too"
+	self assert: (db valueOf: 'SELECT wsum(x) FROM w') equals: (db valueOf: 'SELECT sum(x) FROM w')
+]
