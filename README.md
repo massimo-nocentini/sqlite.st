@@ -205,7 +205,7 @@ The plugin is built into the WebAssembly VMs. On the node VM files are the host'
 
 ## Tests
 
-`SQLite-Callbacks-Tests`: `SQLiteCallbackTest`, 46 tests of the blocks inside SQLite (values both ways, flags, errors, aggregates with batch ends and time slices, a window over batches, collations and their failure, the authorizer, the progress block, nested statements, two processes, terminate, quit with a held operation, reopen, the depth of 64 operations); where the plugin cannot call back only `testUnavailable` runs.
+`SQLite-Callbacks-Tests`: `SQLiteCallbackTest`, 50 tests of the blocks inside SQLite (values both ways, flags, errors, aggregates with batch ends and time slices, a window over batches, collations and their failure, the authorizer, the progress block, nested statements, two processes, terminate, quit with a held operation, reopen, the depth of 64 operations); where the plugin cannot call back only `testUnavailable` runs.
 
 `SQLite-Tests`: 215 tests in 20 classes (open, values, statements, cursors, the failures after rows of a cursor, transactions, timeouts, busy databases, processes, the lifecycle, persistence, backups, blobs, images, sessions and changesets, the extensions, a checklist of the behaviours Pharo-SQLite3's tests check, the contract of the 34 primitives, the packages themselves, and the unavailable plugin). With the plugin all 215 pass on Pharo 12, 13, 14 and 15 (about 9 s); without it 18 pass and 197 skip themselves ("SQLitePlugin not available"). Every statement of the tests has a timeout, every wait is bounded. In pharo-vm, `plugins/SQLitePlugin/tests/run-st-tests.sh <vm-dir> <image>` loads the packages and runs them (`SQLITE_EXPECT_PLUGIN=no` for a VM without the plugin).
 

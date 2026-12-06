@@ -1250,11 +1250,15 @@ SQLiteConnection >> deserialize: aByteArray readOnly: aBoolean [
 
 { #category : 'private' }
 SQLiteConnection >> errorOutsideOperations: anError [
-	"anError of a call that runs SQLite without the callback kit (a session's attach and changeset, an apply), whose queries cannot ask the image: with my authorizer of the image (the group Callbacks), SQLite's SQLiteAuth means that it could not be asked, which its text says"
+	"anError of a call that runs SQLite without the callback kit (a session's attach and changeset, an apply), whose queries cannot ask the image: with my authorizer of the image (the group Callbacks), SQLite's SQLiteAuth means that it could not be asked, which its text says; with my collations of the image, SQLite's 'query aborted' (4) means that a collation could not be asked: the plugin stopped the call and undid it, which its text says too"
 
-	(callbacks notNil and: [ (anError isKindOf: SQLiteAuth) and: [ callbacks hasAuthorizer ] ]) ifTrue: [
+	callbacks ifNil: [ ^ anError ].
+	((anError isKindOf: SQLiteAuth) and: [ callbacks hasAuthorizer ]) ifTrue: [
 		anError messageText: anError messageText asString
 			, ' (the authorizer of the image cannot be asked inside a session''s attach or changeset or a changeset apply, which run without the callback kit: SQLite takes it as a denial; remove the authorizer around the call)' ].
+	((anError isKindOf: SQLiteError) and: [ anError code = 4 and: [ callbacks hasCollations ] ]) ifTrue: [
+		anError messageText: anError messageText asString
+			, ' (a collation of the image cannot be asked inside a session''s changeset or a changeset apply, which run without the callback kit: the call was stopped and nothing of it was kept; an enclosing transaction may still commit)' ].
 	^ anError
 ]
 

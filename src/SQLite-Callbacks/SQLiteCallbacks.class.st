@@ -9,7 +9,7 @@ Once a connection has blocks, each prepare and each batch of a statement is one 
 
 The Restart of `CallbackKitOperation>>#run:` in the debugger (or of a frame below it) closes the batch's operation and sends the batch again: this runs the statement afresh only in the first batch of a cursor; in a later one the close reset the statement under its cursor, so the batch signals `SQLiteMisuse` ('the statement was reset under its cursor') and no row is delivered twice. The Restart of `answerPendingRequest` evaluates the block again for the same request, in any batch.
 
-A session's `attach:` and `changeset` and an `apply:` run without the kit (no operation: SQLite's queries inside them cannot ask the image): the authorizer answers deny there (`SQLiteAuth`, explained by `SQLiteConnection>>#errorOutsideOperations:`), a function of the image fails, a collation of the image stops the call ('query aborted'), the progress block does not run. Remove the authorizer around such a call.
+A session's `attach:` and `changeset` and an `apply:` run without the kit (no operation: SQLite's queries inside them cannot ask the image): the authorizer answers deny there (`SQLiteAuth`, explained by `SQLiteConnection>>#errorOutsideOperations:`), a function of the image fails, a collation of the image stops the call ('query aborted', explained the same way: a changeset is not given, an apply is rolled back to its savepoint and leaves no transaction open, and neither keeps an enclosing transaction from committing; an apply with `SQLiteConflictPolicy>>#noSavepoint:` true leaves its writes, so that transaction then rolls back at its COMMIT), the progress block does not run. Remove the authorizer around such a call. `attach:` itself reads nothing of the table (the session reads its schema at the table's first change, inside that statement's operation), so it works under the authorizer.
 
 The accumulators of the aggregates live with the execution of the statement that steps them (`SQLiteStatement>>#callbackAccumulators`, keyed by the group id the plugin keeps in `sqlite3_aggregate_context`): a group's steps span several batches (each batch is an operation), and the accumulators go at the end of the execution, at a reset and at a release.
 "
@@ -203,6 +203,12 @@ SQLiteCallbacks >> function: aName arguments: anInteger flags: flagSymbols kind:
 SQLiteCallbacks >> hasAuthorizer [
 
 	^ authorizer notNil
+]
+
+{ #category : 'testing' }
+SQLiteCallbacks >> hasCollations [
+
+	^ collations notEmpty
 ]
 
 { #category : 'testing' }

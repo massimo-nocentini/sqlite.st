@@ -307,6 +307,63 @@ SQLiteCallbackTest >> testAuthorizerAndProgressCannotUseTheirConnection [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testBlobSessionAndBackupMatrixInBothRestrictedBlocks [
+	"Every use of the connection by a blob, a session or a backup, inside an authorizer and inside a progress block of that connection: SQLiteMisuse, and nothing changed (agy w4 A5, N1's matrix: the session's enabled: and indirect:, the backup's finish, and each use inside an authorizer were untested)"
+
+	| blob session other backup sql uses check |
+	db execute: 'CREATE TABLE b(v BLOB); INSERT INTO b VALUES (x''01020304''); CREATE TABLE u(k PRIMARY KEY, v)'.
+	db execute: 'CREATE TABLE big(x); INSERT INTO big WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20000) SELECT x FROM c'.
+	blob := db blobOn: 'b' column: 'v' row: 1 writable: true.
+	session := db newSession.
+	session attach: 'u'.
+	db execute: 'INSERT INTO u VALUES (1, 10)'.
+	other := self memory.
+	backup := db newBackupTo: other.
+	sql := 'SELECT sum(a.x) FROM big a, (SELECT 1 UNION ALL SELECT 2) b'.
+	uses := {
+		        (#write -> [ blob write: #[ 9 9 ] at: 0 ]).
+		        (#read -> [ blob readFrom: 0 count: 4 ]).
+		        (#reopen -> [ blob reopenAt: 1 ]).
+		        (#attach -> [ session attach: 'b' ]).
+		        (#changeset -> [ session changeset ]).
+		        (#enabled -> [ session enabled: false ]).
+		        (#indirect -> [ session indirect: true ]).
+		        (#backupStep -> [ backup step: 5 ]).
+		        (#backupFinish -> [ backup finish ]) }.
+	check := [ :install :remove |
+	         | results |
+	         results := Dictionary new.
+	         install value: [
+		         results isEmpty ifTrue: [
+			         uses do: [ :each |
+				         results at: each key put: ([
+					          each value value.
+					          nil ]
+						          on: Error
+						          do: [ :e | e class ]) ] ] ].
+	         self assert: (db valueOf: sql) equals: 400020000.
+	         remove value.
+	         self assert: results size equals: uses size.
+	         results keysAndValuesDo: [ :what :error | self assert: error == SQLiteMisuse description: what , ' answered ' , error printString ] ].
+	check
+		value: [ :action | db progressEvery: 1 do: [ action value. true ] ]
+		value: [ db progressEvery: 1 do: nil ].
+	check
+		value: [ :action | db authorizer: [ :code | action value. #ok ] ]
+		value: [ db authorizer: nil ].
+	"nothing changed"
+	self assert: (blob readFrom: 0 count: 4) equals: #[ 1 2 3 4 ].
+	blob close.
+	self assert: session isEnabled.
+	self assert: session changeset bytes size > 0.
+	[ backup step: 1024 ] whileFalse.
+	backup finish.
+	self assert: (other valueOf: 'SELECT count(*) FROM big') equals: 20000.
+	session close.
+	other close
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testBlobSessionAndBackupCannotUseTheirConnection [
 	"SQLite's rule for an authorizer and a progress block (they must not use their connection) holds for blobs, sessions and backups too: a blob's write, read and reopen, a session's attach and changeset, and a backup's step on its source signal SQLiteMisuse inside such a block and change nothing (agy u6 N1)"
 
@@ -1046,6 +1103,92 @@ SQLiteCallbackTest >> testRowLargerThanTheFreeMemory [
 	self assert: CallbackKitOperation roomMade > room.
 	blob := nil.
 	self assert: (db valueOf: 'SELECT same(41) + 1') equals: 42
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testApplyToACollatedKeyIsUndone [
+	"An apply to a table whose key has a collation of the image, which cannot be asked outside an operation: the apply fails with SQLiteError 'query aborted', explained, keeps none of its rows and leaves no transaction open; inside a transaction the transaction still commits its own writes (agy w4 A4: the apply left its savepoint, so a transaction, open, and poisoned the enclosing one, whose COMMIT then rolled everything back); with noSavepoint its writes stay, so the transaction does not commit"
+
+	| source changeset replica error policy |
+	source := self memory.
+	source execute: 'CREATE TABLE kv(k TEXT PRIMARY KEY, v)'.
+	changeset := source trackChangesDuring: [ source execute: 'INSERT INTO kv VALUES (''a'', 1), (''b'', 2), (''c'', 3)' ].
+	source close.
+	replica := self memory.
+	replica createCollation: 'backwards' do: [ :a :b | (b compare: a) - 2 ].
+	replica execute: 'CREATE TABLE kv(k TEXT PRIMARY KEY COLLATE backwards, v); CREATE TABLE other(x)'.
+	replica execute: 'INSERT INTO kv VALUES (''z'', 0)'.
+	error := [ replica apply: changeset ] on: SQLiteError do: [ :e | e ].
+	self assert: (error isKindOf: SQLiteError).
+	self assert: error code equals: 4.
+	self assert: (error messageText includesSubstring: 'a collation of the image cannot be asked').
+	self deny: replica isInTransaction.
+	self assert: (replica valueOf: 'SELECT count(*) FROM kv') equals: 1.
+	"inside a transaction"
+	replica execute: 'BEGIN'.
+	replica execute: 'INSERT INTO other VALUES (1)'.
+	error := [ replica apply: changeset ] on: SQLiteError do: [ :e | e ].
+	self assert: error code equals: 4.
+	self assert: replica isInTransaction.
+	replica execute: 'COMMIT'.
+	self assert: (replica valueOf: 'SELECT count(*) FROM other') equals: 1.
+	self assert: (replica valueOf: 'SELECT count(*) FROM kv') equals: 1.
+	"without the apply's savepoint, inside a transaction: its writes would stay, so the COMMIT rolls back"
+	policy := SQLiteConflictPolicy default
+		          noSavepoint: true;
+		          yourself.
+	replica execute: 'BEGIN'.
+	replica execute: 'INSERT INTO other VALUES (2)'.
+	[ replica apply: changeset policy: policy ] on: SQLiteError do: [ :e | e ].
+	self should: [ replica execute: 'COMMIT' ] raise: SQLiteError.
+	self deny: replica isInTransaction.
+	self assert: (replica valueOf: 'SELECT count(*) FROM other') equals: 1.
+	self assert: (replica valueOf: 'PRAGMA integrity_check') equals: 'ok'.
+	replica close
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testAttachUnderAnAuthorizer [
+	"A session's attach: under an authorizer of the image works (the session reads the table's schema at its first change, inside the operation of that statement, where the authorizer is asked); its changeset, which runs without the kit, cannot ask it: SQLiteAuth, explained (agy w4 A4: the attach under an authorizer was untested)"
+
+	| session error asked |
+	db execute: 'CREATE TABLE kv(k PRIMARY KEY, v)'.
+	asked := 0.
+	db authorizer: [ :action |
+		asked := asked + 1.
+		#ok ].
+	session := db newSession.
+	session attach: 'kv'.
+	db execute: 'INSERT INTO kv VALUES (1, ''one'')'.
+	self assert: asked > 0.
+	error := [ session changeset ] on: SQLiteAuth do: [ :e | e ].
+	self assert: error class equals: SQLiteAuth.
+	self assert: (error messageText includesSubstring: 'cannot be asked').
+	db authorizer: nil.
+	self assert: session changeset bytes size > 0.
+	session close
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testChangesetOfACollatedKeyIsNotGiven [
+	"A session's changeset over a table whose key has a collation of the image, which cannot be asked there (no operation): the changeset is not given (SQLiteError 'query aborted', explained; before, it came back built with comparisons answered 0), and the enclosing transaction still commits (agy w4 A4: it was poisoned, and its COMMIT rolled everything back)"
+
+	| session error |
+	db createCollation: 'backwards' do: [ :a :b | (b compare: a) - 2 ].
+	db execute: 'CREATE TABLE kv(k TEXT PRIMARY KEY COLLATE backwards, v); CREATE TABLE other(x)'.
+	session := db newSession.
+	session attach: 'kv'.
+	db execute: 'BEGIN'.
+	db execute: 'INSERT INTO other VALUES (1)'.
+	db execute: 'INSERT INTO kv VALUES (''a'', 1), (''b'', 2)'.
+	error := [ session changeset ] on: SQLiteError do: [ :e | e ].
+	self assert: (error isKindOf: SQLiteError).
+	self assert: error code equals: 4.
+	self assert: (error messageText includesSubstring: 'a collation of the image cannot be asked').
+	db execute: 'COMMIT'.
+	self assert: (db valueOf: 'SELECT count(*) FROM other') equals: 1.
+	self assert: (db valueOf: 'SELECT count(*) FROM kv') equals: 2.
+	session close
 ]
 
 { #category : 'tests' }
