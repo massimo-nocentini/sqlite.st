@@ -695,6 +695,47 @@ SQLiteCallbackTest >> testQuitWithAnOperationHeldAsByADebugger [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testResumeOfAnOuterOperationIsRefused [
+	"A block of an inner statement (INSERT ... g(?), run by the block of f in the outer UPDATE of the same connection) sends the outer statement's primitive by hand with an answer it forged for the outer operation: the plugin refuses to resume the outer operation while the inner one is live (CallbackKitError, the outer stays live), as it refuses its close; the UPDATE then ends consistently (agy u6 A2: the outer statement ran to its end under the inner one, its writes vanished, and it ran again)"
+
+	| connection error stmt1 |
+	connection := self open: 'resume.db'.
+	connection execute: 'CREATE TABLE r(x INTEGER); CREATE TABLE log(y INTEGER)'.
+	connection transaction: [ 1 to: 10 do: [ :i | connection execute: 'INSERT INTO r VALUES (?)' with: { i } ] ].
+	connection createFunction: 'g' arguments: 1 do: [ :x |
+		x = 5 ifTrue: [
+			| op1 |
+			op1 := connection callbacks runningOperations first.
+			stmt1 := (connection callbacks instVarNamed: #running) first value.
+			op1 instVarNamed: #answer put: op1 requestArgs first * 10.
+			op1 instVarNamed: #answerSeq put: op1 requestSeq.
+			error := [
+			         SQLitePrimitives
+				         primStep: stmt1 handle
+				         into: (Array new: 256)
+				         max: 256
+				         limits: ((WordArray new: 8)
+						          at: 2 put: 16rFFFFFFFF;
+						          yourself)
+				         header: (WordArray new: 10)
+				         wide: WideString new
+				         op: op1 ]
+				         on: Error
+				         do: [ :e | e ].
+			self assert: op1 isLive ].
+		x ].
+	connection createFunction: 'f' arguments: 1 do: [ :x |
+		connection execute: 'INSERT INTO log VALUES (g(?))' with: { x }.
+		x * 10 ].
+	connection execute: 'UPDATE r SET x = f(x)'.
+	self assert: error class equals: CallbackKitError.
+	self assert: ((connection rowsOf: 'SELECT x FROM r ORDER BY rowid') collect: [ :row | row at: 1 ]) asArray equals: (10 to: 100 by: 10) asArray.
+	self assert: ((connection rowsOf: 'SELECT y FROM log ORDER BY rowid') collect: [ :row | row at: 1 ]) asArray equals: (1 to: 10) asArray.
+	self assert: (connection valueOf: 'PRAGMA integrity_check') equals: 'ok'.
+	self assertNoLiveOperation
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testReopenFromABlockRefused [
 	"reopen from a block of the connection is refused (SQLiteMisuse) and changes nothing: the statement of the block ends normally with its operation, and the close afterwards closes the one C connection (no leak: the plugin's live connections drop back, the WAL files go)"
 
