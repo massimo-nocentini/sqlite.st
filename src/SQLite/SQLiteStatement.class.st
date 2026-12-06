@@ -260,7 +260,7 @@ SQLiteStatement >> drainRowsInTransaction [
 
 { #category : 'accessing' }
 SQLiteStatement >> elapsed [
-	"The time my current execution has spent in SQLite"
+	"The time my current execution has spent in SQLite (with blocks of the image, the group Callbacks: their time is left out when the statement has a timeout or the connection a progress block, else it is counted)"
 
 	^ Duration milliSeconds: elapsedUs // 1000
 ]

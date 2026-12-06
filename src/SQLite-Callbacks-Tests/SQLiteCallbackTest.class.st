@@ -647,6 +647,37 @@ SQLiteCallbackTest >> testFunctionQueriesItsConnection [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testLongSqlWithAnAuthorizer [
+	"The prepare of 2 MB of SQL that asks the authorizer about 300 times does not scan or convert the whole SQL again at every resend (agy u6 A15: 386 ms in ASCII, 1221 ms with one non-ASCII character, against 4 and 9 ms without an authorizer): it costs a few times the prepare without one"
+
+	| columns sqlA sqlW calls time withA withW withoutA withoutW |
+	columns := (1 to: 300) inject: '' into: [ :acc :i | acc , 'x, ' ].
+	sqlA := 'SELECT ' , columns , 'x FROM t /* ' , (String new: 2000000 withAll: $a) , ' */'.
+	sqlW := 'SELECT ' , columns , 'x FROM t /* ' , (String new: 2000000 withAll: $a) , (String with: (Character value: 233)) , ' */'.
+	time := [ :sql |
+	        | best |
+	        best := SmallInteger maxVal.
+	        3 timesRepeat: [
+		        | t |
+		        Smalltalk garbageCollectMost.
+		        t := Time microsecondClockValue.
+		        (db prepare: sql) release.
+		        best := best min: Time microsecondClockValue - t ].
+	        best ].
+	withoutA := time value: sqlA.
+	withoutW := time value: sqlW.
+	calls := 0.
+	db authorizer: [ :action |
+		calls := calls + 1.
+		#ok ].
+	withA := time value: sqlA.
+	withW := time value: sqlW.
+	self assert: calls > 900.
+	self assert: withA < (withoutA * 5 + 20000) description: 'ASCII: ' , withA printString , ' us against ' , withoutA printString.
+	self assert: withW < (withoutW * 5 + 20000) description: 'non-ASCII: ' , withW printString , ' us against ' , withoutW printString
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testManyCallsWithScavenges [
 
 	| before rows |
