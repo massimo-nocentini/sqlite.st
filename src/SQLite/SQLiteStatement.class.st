@@ -502,8 +502,9 @@ SQLiteStatement >> limitsWordsExecution: startExecution [
 
 { #category : 'private' }
 SQLiteStatement >> markClosed: aSymbol [
-	"I was released (or my connection closed): forget my handle"
+	"I was released (or my connection closed, or I am of a previous session): forget my handle, and my live cursor, which signals SQLiteClosed at its next batch (its rows read already are delivered first)"
 
+	cursor := nil.
 	handle ifNil: [ ^ self ].
 	handle := nil.
 	closeReason := aSymbol.
@@ -678,9 +679,11 @@ SQLiteStatement >> reset [
 
 { #category : 'private' }
 SQLiteStatement >> resetIfRunning [
-	"Inside critical: reset me when I stopped between rows or busy (it releases my locks)"
+	"Inside critical: reset me when I stopped between rows or busy (it releases my locks); when I am of a previous session of the image, my handle is stale: I am only marked closed (#restart)"
 
-	(isRunning and: [ handle notNil ]) ifTrue: [ self primReset: false ]
+	handle ifNil: [ ^ self ].
+	self isOfThisSession ifFalse: [ ^ self markClosed: #restart ].
+	isRunning ifTrue: [ self primReset: false ]
 ]
 
 { #category : 'private' }

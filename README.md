@@ -133,7 +133,7 @@ The plugin never sleeps inside SQLite: a statement that finds the file locked by
 
 ## Lifecycle
 
-`close` closes a connection and its statements, blobs, backups and sessions at once; what nobody holds is closed by its finalizer; quitting the image closes every connection. A connection does not survive a restart of the image: its use then signals `SQLiteClosed` (`#restart`), and `reopen` opens it again from its path and options with its limits (the last `limits:` and every `limitAt:put:` after it) and switches, and an empty statement cache. A connection of `SQLite fromBytes:` cannot be reopened once closed (its temporary file was deleted): `reopen` signals `SQLiteClosed`. `SQLite releaseAll` closes every connection.
+`close` closes a connection and its statements, blobs, backups and sessions at once; what nobody holds is closed by its finalizer; quitting the image closes every connection. A connection does not survive a restart of the image: its use then signals `SQLiteClosed` (`#restart`) (a cursor that was open then still closes without an error: its statement is only marked closed, no stale handle reaches the plugin), and `reopen` opens it again from its path and options with its limits (the last `limits:` and every `limitAt:put:` after it) and switches, and an empty statement cache. A connection of `SQLite fromBytes:` cannot be reopened once closed (its temporary file was deleted): `reopen` signals `SQLiteClosed`. `SQLite releaseAll` closes every connection.
 
 ## The plugin
 
@@ -167,7 +167,7 @@ The plugin is built into the WebAssembly VMs. On the node VM files are the host'
 
 ## Tests
 
-`SQLite-Tests`: 209 tests in 20 classes (open, values, statements, cursors, the failures after rows of a cursor, transactions, timeouts, busy databases, processes, the lifecycle, persistence, backups, blobs, images, sessions and changesets, the extensions, a checklist of the behaviours Pharo-SQLite3's tests check, the contract of the 34 primitives, the packages themselves, and the unavailable plugin). With the plugin all 209 pass on Pharo 12, 13, 14 and 15 (about 9 s); without it 18 pass and 191 skip themselves ("SQLitePlugin not available"). Every statement of the tests has a timeout, every wait is bounded. In pharo-vm, `plugins/SQLitePlugin/tests/run-st-tests.sh <vm-dir> <image>` loads the packages and runs them (`SQLITE_EXPECT_PLUGIN=no` for a VM without the plugin).
+`SQLite-Tests`: 214 tests in 20 classes (open, values, statements, cursors, the failures after rows of a cursor, transactions, timeouts, busy databases, processes, the lifecycle, persistence, backups, blobs, images, sessions and changesets, the extensions, a checklist of the behaviours Pharo-SQLite3's tests check, the contract of the 34 primitives, the packages themselves, and the unavailable plugin). With the plugin all 214 pass on Pharo 12, 13, 14 and 15 (about 9 s); without it 18 pass and 196 skip themselves ("SQLitePlugin not available"). Every statement of the tests has a timeout, every wait is bounded. In pharo-vm, `plugins/SQLitePlugin/tests/run-st-tests.sh <vm-dir> <image>` loads the packages and runs them (`SQLITE_EXPECT_PLUGIN=no` for a VM without the plugin).
 
 ## Benchmarks
 

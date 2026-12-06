@@ -157,13 +157,16 @@ SQLiteCursor >> fetchFromPlugin [
 
 { #category : 'private' }
 SQLiteCursor >> giveBackStatement [
-	"My statement goes back where it came from (once)"
+	"My statement goes back where it came from (once); a statement of a previous session of the image is only marked closed (its handle is stale)"
 
 	| s |
 	s := statement ifNil: [ ^ self ].
 	statement := nil.
 	s cursorClosed: self.
 	(s isClosed or: [ SQLitePrimitives isAvailable not ]) ifTrue: [ ^ self ].
+	s isOfThisSession ifFalse: [
+		s markClosed: #restart.
+		^ self ].
 	columns ifNil: [ columns := s columns ].
 	connection critical: [
 		returnTo = #release ifTrue: [ ^ s release ].

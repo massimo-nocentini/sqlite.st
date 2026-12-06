@@ -39,9 +39,12 @@ SQLiteStatementCache >> capacity: anInteger [
 
 { #category : 'using' }
 SQLiteStatementCache >> checkIn: aStatement [
-	"Take aStatement back: keep it (reset when it is still running) or release it"
+	"Take aStatement back: keep it (reset when it is still running) or release it; a statement of a previous session of the image is only marked closed (its handle is stale)"
 
 	aStatement isClosed ifTrue: [ ^ self ].
+	aStatement isOfThisSession ifFalse: [
+		aStatement markClosed: #restart.
+		^ self ].
 	(capacity = 0 or: [ idle includesKey: aStatement sql ]) ifTrue: [ ^ aStatement release ].
 	aStatement resetIfRunning.
 	aStatement forgetOwnLimits.

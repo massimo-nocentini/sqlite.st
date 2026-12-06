@@ -293,6 +293,80 @@ SQLiteCursorTest >> testNextBatchAfterARestart [
 	self assert: cursor rowCount equals: 10
 ]
 
+{ #category : 'helpers' }
+SQLiteCursorTest >> restartUnder: aConnection [
+	"As after a save and a restart of the image: a new session, and the plugin knows none of the handles of before (each is stale)"
+
+	SQLitePrimitives testHook: #session value: Object new.
+	SQLitePrimitives primRelease: aConnection handle
+]
+
+{ #category : 'tests' }
+SQLiteCursorTest >> testCloseAfterARestart [
+	"A cursor of a previous session of the image, with rows read ahead, closes without an error, whatever its statement goes back to (the cache, #keep, #release); the statement is marked closed (#restart), the cache does not keep it, and no stale handle reaches the plugin (a real save and restart: agy-verify u3 a3.st R1-R4)"
+
+	| cursors prepared released |
+	db limits: (db limits rowsPerBatch: 10; yourself).
+	cursors := OrderedCollection new.
+	cursors add: (db query: (self numbers: 100)).
+	cursors add: ((db query: (self numbers: 90)) nextBatch; yourself).
+	prepared := db prepare: (self numbers: 80).
+	cursors add: prepared cursor.
+	released := db prepare: (self numbers: 70).
+	cursors add: (db critical: [ released newCursorReturningTo: #release ]).
+	cursors do: [ :each | self assert: each next notNil ].
+	self restartUnder: db.
+	cursors do: [ :each |
+		each close.
+		self assert: each isClosed.
+		self assert: each next isNil.
+		self assert: each nextBatch isNil ].
+	self assert: prepared isClosed.
+	self deny: prepared hasCursor.
+	self assert: released isClosed.
+	self should: [ prepared cursor ] raise: SQLiteClosed withExceptionDo: [ :error | self assert: error reason equals: #restart ]
+]
+
+{ #category : 'tests' }
+SQLiteCursorTest >> testCheckInAfterARestart [
+	"A statement of the cache that is given back after a restart (withStatement:do: unwinding, as execute: does) is marked closed, not reset with its stale handle"
+
+	| statement |
+	db withStatement: (self numbers: 100) do: [ :s |
+		statement := s.
+		(s cursorWith: #()) next.
+		self restartUnder: db ].
+	self assert: statement isClosed.
+	"the same when an error unwinds the block, on another connection (the plugin released the first one)"
+	SQLitePrimitives clearTestHooks.
+	db := self memory.
+	statement := nil.
+	self
+		should: [ db withStatement: (self numbers: 100) do: [ :s | statement := s. self restartUnder: db. Error signal: 'unwind' ] ]
+		raise: Error
+		withExceptionDo: [ :error | self assert: error messageText equals: 'unwind' ].
+	self assert: statement isClosed
+]
+
+{ #category : 'tests' }
+SQLiteCursorTest >> testStatementForgetsItsCursorWhenClosed [
+	"A prepared statement whose connection was closed under its live cursor has no cursor any more (a new one signals SQLiteClosed, not SQLiteMisuse); the cursor delivers the rows it read ahead, then signals SQLiteClosed"
+
+	| prepared cursor rows |
+	db limits: (db limits rowsPerBatch: 10; yourself).
+	prepared := db prepare: (self numbers: 100).
+	cursor := prepared cursor.
+	self assert: cursor next first equals: 1.
+	self assert: prepared hasCursor.
+	db close.
+	self deny: prepared hasCursor.
+	self should: [ prepared cursorWith: #() ] raise: SQLiteClosed.
+	rows := OrderedCollection new.
+	self should: [ [ cursor next ifNotNil: [ :row | rows add: row first ] ] doWhileTrue: [ true ] ] raise: SQLiteClosed.
+	self assert: rows asArray equals: (2 to: 10) asArray.
+	self assert: cursor isClosed
+]
+
 { #category : 'tests' }
 SQLiteCursorTest >> testNextBatchAfterARestartWhileGrowing [
 	"A restart in the middle of the growth of the first batches (default limits: 16, then 32 rows): the rows already fetched are delivered, then the next call of the plugin signals SQLiteClosed (#restart) and the cursor is closed"
