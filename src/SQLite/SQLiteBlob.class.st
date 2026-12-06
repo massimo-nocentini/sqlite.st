@@ -61,12 +61,15 @@ SQLiteBlob >> checkUsable [
 
 { #category : 'lifecycle' }
 SQLiteBlob >> close [
-	"Release me in the plugin now; closing twice does nothing"
+	"Release me in the plugin now; closing twice does nothing. When the plugin refuses (an authorizer or a progress block of my connection runs: SQLite's rule), signal SQLiteMisuse and change nothing: I stay open"
 
-	| h |
+	| h answer |
 	h := handle ifNil: [ ^ self ].
-	self markClosed: #closed.
-	(session == SQLitePrimitives session and: [ SQLitePrimitives isAvailable ]) ifTrue: [ SQLitePrimitives primRelease: h ]
+	(session == SQLitePrimitives session and: [ SQLitePrimitives isAvailable ]) ifTrue: [
+		answer := SQLitePrimitives primRelease: h.
+		(answer sqliteFailed and: [ answer isBusyWithBlock ]) ifTrue: [
+			^ (SQLiteMisuse new setCode: 21 extendedCode: 21) signal: 'a block of the image runs inside SQLite on this connection (an authorizer or a progress block): the blob cannot be closed from there' ] ].
+	self markClosed: #closed
 ]
 
 { #category : 'accessing' }

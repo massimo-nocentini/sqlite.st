@@ -928,6 +928,53 @@ SQLiteCallbackTest >> testReleaseAllWhileABlockRuns [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testReleaseInsideARestrictedBlockIsRefused [
+	"Inside a progress block (or an authorizer) of their connection, a statement's release, a blob's and a session's close and a backup's finish (on its source) signal SQLiteMisuse and change nothing: the object stays open, the plugin keeps it, and it is released afterwards (agy u6 A6: they said closed while the plugin kept them)"
+
+	| st blob session other backup results counts |
+	db execute: 'CREATE TABLE b(v BLOB); INSERT INTO b VALUES (x''01020304''); CREATE TABLE u(k PRIMARY KEY, v)'.
+	db execute: 'CREATE TABLE big(x); INSERT INTO big WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20000) SELECT x FROM c'.
+	st := db prepare: 'SELECT 42'.
+	blob := db blobOn: 'b' column: 'v' row: 1 writable: false.
+	session := db newSession.
+	other := self memory.
+	backup := db newBackupTo: other.
+	counts := [ (db info) in: [ :info | { info at: #statements. info at: #blobs. info at: #sessions. info at: #backups } ] ].
+	results := Dictionary new.
+	db progressEvery: 1 do: [
+		results isEmpty ifTrue: [
+			{
+				(#statement -> [ st release ]).
+				(#blob -> [ blob close ]).
+				(#session -> [ session close ]).
+				(#backup -> [ backup finish ]) } do: [ :each |
+				results at: each key put: ([
+					 each value value.
+					 nil ]
+						 on: Error
+						 do: [ :e | e class ]) ] ].
+		true ].
+	self assert: (db valueOf: 'SELECT sum(a.x) FROM big a, (SELECT 1 UNION ALL SELECT 2) b') equals: 400020000.
+	db progressEvery: 1 do: nil.
+	self assert: results size equals: 4.
+	results keysAndValuesDo: [ :what :error | self assert: error == SQLiteMisuse description: what , ' answered ' , error printString ].
+	self deny: st isClosed.
+	self deny: blob isClosed.
+	self deny: session isClosed.
+	self deny: backup isClosed.
+	self assert: (db valueOf: 'SELECT 42') equals: 42.
+	self assert: (counts value first: 4) allButFirst equals: #( 1 1 1 ).
+	st release.
+	blob close.
+	session close.
+	backup finish.
+	self assert: st isClosed.
+	self assert: backup isClosed.
+	self assert: counts value allButFirst equals: #( 0 0 0 ).
+	other close
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testNamesDifferOutsideASCII [
 	"SQLite folds the case of ASCII letters only: functions 'É' and 'é' are two functions with their own blocks, collations too; 'A' and 'a' name one (agy u6 A12: they shared a key, and an unrelated block ran)"
 

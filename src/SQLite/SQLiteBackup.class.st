@@ -77,12 +77,15 @@ SQLiteBackup >> destination [
 
 { #category : 'lifecycle' }
 SQLiteBackup >> finish [
-	"Release me in the plugin now (done or not); the destination takes statements again.  Finishing twice does nothing"
+	"Release me in the plugin now (done or not); the destination takes statements again.  Finishing twice does nothing. When the plugin refuses (an authorizer or a progress block of my source runs: SQLite's rule), signal SQLiteMisuse and change nothing: I stay live"
 
-	| h |
+	| h answer |
 	h := handle ifNil: [ ^ self ].
-	self markClosed: #closed.
-	(session == SQLitePrimitives session and: [ SQLitePrimitives isAvailable ]) ifTrue: [ SQLitePrimitives primRelease: h ]
+	(session == SQLitePrimitives session and: [ SQLitePrimitives isAvailable ]) ifTrue: [
+		answer := SQLitePrimitives primRelease: h.
+		(answer sqliteFailed and: [ answer isBusyWithBlock ]) ifTrue: [
+			^ (SQLiteMisuse new setCode: 21 extendedCode: 21) signal: 'a block of the image runs inside SQLite on this connection (an authorizer or a progress block): the backup cannot be finished from there' ] ].
+	self markClosed: #closed
 ]
 
 { #category : 'testing' }

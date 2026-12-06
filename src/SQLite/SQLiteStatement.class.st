@@ -664,16 +664,19 @@ SQLiteStatement >> readInfo [
 
 { #category : 'lifecycle' }
 SQLiteStatement >> release [
-	"Free me in the plugin now; releasing twice does nothing"
+	"Free me in the plugin now; releasing twice does nothing. When the plugin refuses (an authorizer or a progress block of my connection runs: SQLite's rule), signal SQLiteMisuse and change nothing: I stay open"
 
-	| h |
+	| h answer |
 	h := handle ifNil: [ ^ self ].
 	connection callbacks ifNotNil: [ :blocks | blocks checkNotStepping: self ].
+	(session == SQLitePrimitives session and: [ SQLitePrimitives isAvailable ]) ifTrue: [
+		answer := SQLitePrimitives primRelease: h.
+		(answer sqliteFailed and: [ answer isBusyWithBlock ]) ifTrue: [
+			^ (SQLiteMisuse new setCode: 21 extendedCode: 21) signal: 'a block of the image runs inside SQLite on this connection (an authorizer or a progress block): the statement cannot be released from there' ] ].
 	cursor ifNotNil: [ :live | live markClosed ].
 	cursor := nil.
 	self markClosed: #closed.
-	connection removeChild: self.
-	(session == SQLitePrimitives session and: [ SQLitePrimitives isAvailable ]) ifTrue: [ SQLitePrimitives primRelease: h ]
+	connection removeChild: self
 ]
 
 { #category : 'state' }
