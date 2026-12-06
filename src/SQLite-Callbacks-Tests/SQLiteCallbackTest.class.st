@@ -212,6 +212,63 @@ SQLiteCallbackTest >> testAuthorizerAndProgressCannotUseTheirConnection [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testBlobSessionAndBackupCannotUseTheirConnection [
+	"SQLite's rule for an authorizer and a progress block (they must not use their connection) holds for blobs, sessions and backups too: a blob's write, read and reopen, a session's attach and changeset, and a backup's step on its source signal SQLiteMisuse inside such a block and change nothing (agy u6 N1)"
+
+	| blob session other backup results sql |
+	db execute: 'CREATE TABLE b(v BLOB); INSERT INTO b VALUES (x''01020304''); CREATE TABLE u(k PRIMARY KEY, v)'.
+	db execute: 'CREATE TABLE big(x); INSERT INTO big WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20000) SELECT x FROM c'.
+	blob := db blobOn: 'b' column: 'v' row: 1 writable: true.
+	session := db newSession.
+	session attach: 'u'.
+	db execute: 'INSERT INTO u VALUES (1, 10)'.
+	other := self memory.
+	backup := db newBackupTo: other.
+	sql := 'SELECT sum(a.x) FROM big a, (SELECT 1 UNION ALL SELECT 2) b'.
+	results := Dictionary new.
+	db progressEvery: 1 do: [
+		results isEmpty ifTrue: [
+			{
+				(#write -> [ blob write: #[ 9 9 ] at: 0 ]).
+				(#read -> [ blob readFrom: 0 count: 4 ]).
+				(#reopen -> [ blob reopenAt: 1 ]).
+				(#attach -> [ session attach: 'b' ]).
+				(#changeset -> [ session changeset ]).
+				(#backupStep -> [ backup step: 5 ]) } do: [ :each |
+				results at: each key put: ([
+					 each value value.
+					 nil ]
+						 on: Error
+						 do: [ :e | e class ]) ] ].
+		true ].
+	self assert: (db valueOf: sql) equals: 400020000.
+	results keysAndValuesDo: [ :what :error | self assert: error == SQLiteMisuse description: what , ' answered ' , error printString ].
+	self assert: results size equals: 6.
+	db progressEvery: 1 do: nil.
+	results := Dictionary new.
+	db authorizer: [ :action |
+		results isEmpty ifTrue: [
+			results at: #write put: ([
+				 blob write: #[ 7 7 ] at: 2.
+				 nil ]
+					 on: Error
+					 do: [ :e | e class ]) ].
+		#ok ].
+	self assert: (db valueOf: 'SELECT count(*) FROM big') equals: 20000.
+	self assert: (results at: #write) equals: SQLiteMisuse.
+	db authorizer: nil.
+	self assert: (blob readFrom: 0 count: 4) equals: #[ 1 2 3 4 ].
+	blob close.
+	self assert: session changeset size > 0.
+	session close.
+	backup step: 1024.
+	self assert: backup isDone.
+	backup finish.
+	self assert: (db valueOf: 'PRAGMA integrity_check') equals: 'ok'.
+	other close
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testBackend [
 
 	| info |
