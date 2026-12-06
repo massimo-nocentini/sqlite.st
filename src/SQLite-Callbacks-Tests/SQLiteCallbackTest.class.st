@@ -625,6 +625,22 @@ SQLiteCallbackTest >> testResumedWarningReturnsIntoTheBlock [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testRowLargerThanTheFreeMemory [
+	"On a connection with blocks a row is made on the operation's stack, where the plugin never collects nor grows memory: a blob larger than the free old space finds no room there. The plugin answers the operation fresh with the bytes the row needs (not a failure the VM retries), the image grows memory, and the step runs again"
+
+	| bytes room blob |
+	db createFunction: 'same' arguments: 1 do: [ :x | x ].
+	Smalltalk garbageCollect.
+	bytes := (Smalltalk vm parameterAt: 54) + (16 * 1024 * 1024).
+	room := CallbackKitOperation roomMade.
+	blob := db valueOf: 'SELECT zeroblob(?)' with: { bytes }.
+	self assert: blob size equals: bytes.
+	self assert: CallbackKitOperation roomMade > room.
+	blob := nil.
+	self assert: (db valueOf: 'SELECT same(41) + 1') equals: 42
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testStatementCollectedInsideAProgressBlockIsReleasedAfterIt [
 	"A statement collected while a progress block of its connection runs: the plugin refuses its finalizer's release (the connection is the block's), which SQLiteHandleFinalizer keeps and releases when the operation ends, not at the connection's close"
 
