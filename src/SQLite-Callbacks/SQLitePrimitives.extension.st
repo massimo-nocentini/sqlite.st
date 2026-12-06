@@ -2,10 +2,10 @@ Extension { #name : 'SQLitePrimitives' }
 
 { #category : '*SQLite-Callbacks' }
 SQLitePrimitives class >> failed: errorCode operation: anOperation [
-	"The answer of a primitive sent with anOperation of the callback kit that failed. The kit's own failures (the block answered a value of a kind SQLite cannot take, too many live operations, no backend, an operation closed, aborted or of an earlier session, destinations of the batch changed while a block ran) are signalled by the operation, closed first (CallbackKitOperation>>#failed:); the others, the statement's or the connection's (as without an operation), close it and answer a SQLiteFailure"
+	"The answer of a primitive sent with anOperation of the callback kit that failed. The kit's own failures (the block answered a value of a kind SQLite cannot take, too many live operations, no backend, an operation closed, aborted or of an earlier session, destinations of the batch changed while a block ran, made read-only among them: the resend's check of its arguments answers #'no modification') are signalled by the operation, closed first (CallbackKitOperation>>#failed:); the others, the statement's or the connection's (as without an operation), close it and answer a SQLiteFailure"
 
 	((#( #'callback error' #'resource limit exceeded' #'unsupported operation' ) includes: errorCode) or: [
-		 anOperation id ~= 0 and: [ #( #'not found' #'inappropriate operation' #'bad argument' ) includes: errorCode ] ]) ifTrue: [
+		 anOperation id ~= 0 and: [ #( #'not found' #'inappropriate operation' #'bad argument' #'no modification' ) includes: errorCode ] ]) ifTrue: [
 		anOperation failed: errorCode.
 		^ self resumedKitFailure: errorCode operation: anOperation ].
 	anOperation close.

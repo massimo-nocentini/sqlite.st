@@ -1141,6 +1141,58 @@ SQLiteCallbackTest >> testTamperedDestinationsAreRefused [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testTamperedHeaderAndInfoAreRefused [
+	"A block that changes the step's header (op.buffers' second slot) or the prepare's info (its first): the batch or the prepare signals CallbackKitError, the kit's error (also for the object itself made read-only, which the resend's own check of its arguments refuses with #'no modification'), and nothing is written into the object put there. A header made read-only, nil or bytes is refused before SQLite goes on (a DML statement then changes nothing); a mutable words object of another class (a WideString) at the end, where the plugin checks the class (agy's review of workflow 4, A1)"
+
+	#( #wide #readOnly #nil #bytes ) do: [ :mode |
+		| done error swapped |
+		done := false.
+		swapped := nil.
+		db createFunction: 'f' arguments: 1 do: [ :x |
+			done ifFalse: [
+				| buffers |
+				done := true.
+				buffers := db callbacks runningOperations last instVarNamed: #buffers.
+				mode = #wide ifTrue: [ buffers at: 2 put: (swapped := WideString new: 10) ].
+				mode = #readOnly ifTrue: [ (buffers at: 2) beReadOnlyObject ].
+				mode = #nil ifTrue: [ buffers at: 2 put: nil ].
+				mode = #bytes ifTrue: [ buffers at: 2 put: (swapped := ByteArray new: 64) ] ].
+			x ].
+		error := [ db execute: 'UPDATE t SET x = f(x) + 10' ]
+			         on: Error
+			         do: [ :e | e ].
+		self assert: error class == CallbackKitError description: mode , ': ' , error printString.
+		swapped ifNotNil: [ self assert: (swapped allSatisfy: [ :each | each = swapped first ]) description: mode ].
+		mode = #wide ifFalse: [ self assert: (self column: 'SELECT x FROM t ORDER BY x') = #( 1 2 3 ) description: mode ].
+		self assertNoLiveOperation.
+		db removeFunction: 'f' arguments: 1.
+		db execute: 'UPDATE t SET x = x - 10 WHERE x > 10' ].
+	"the prepare's info, from an authorizer"
+	#( #wide #readOnly #nil ) do: [ :mode |
+		| done error swapped |
+		done := false.
+		swapped := nil.
+		db authorizer: [ :action |
+			done ifFalse: [
+				| buffers |
+				done := true.
+				buffers := db callbacks runningOperations last instVarNamed: #buffers.
+				mode = #wide ifTrue: [ buffers at: 1 put: (swapped := WideString new: 8) ].
+				mode = #readOnly ifTrue: [ (buffers at: 1) beReadOnlyObject ].
+				mode = #nil ifTrue: [ buffers at: 1 put: nil ] ].
+			#ok ].
+		error := [ db prepare: 'SELECT x FROM t' ]
+			         on: Error
+			         do: [ :e | e ].
+		db authorizer: nil.
+		self assert: error class == CallbackKitError description: 'prepare ' , mode , ': ' , error printString.
+		swapped ifNotNil: [ self assert: (swapped allSatisfy: [ :each | each = swapped first ]) description: mode ].
+		self assertNoLiveOperation ].
+	self assert: (self column: 'SELECT x FROM t ORDER BY x') equals: #( 1 2 3 ).
+	self assert: (db valueOf: 'PRAGMA integrity_check') equals: 'ok'
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testTerminateTheCallerInsideABlock [
 
 	| entered process |
