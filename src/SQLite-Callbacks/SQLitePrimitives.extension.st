@@ -4,10 +4,21 @@ Extension { #name : 'SQLitePrimitives' }
 SQLitePrimitives class >> failed: errorCode operation: anOperation [
 	"The answer of a primitive sent with anOperation of the callback kit that failed. The kit's own failures (the block answered a value of a kind SQLite cannot take, too many live operations, no backend, an operation closed, aborted or of an earlier session) are signalled by the operation, closed first (CallbackKitOperation>>#failed:); the others, the statement's or the connection's (as without an operation), close it and answer a SQLiteFailure"
 
-	(#( #'callback error' #'resource limit exceeded' #'unsupported operation' ) includes: errorCode) ifTrue: [ ^ anOperation failed: errorCode ].
-	(anOperation id ~= 0 and: [ #( #'not found' #'inappropriate operation' ) includes: errorCode ]) ifTrue: [ ^ anOperation failed: errorCode ].
+	((#( #'callback error' #'resource limit exceeded' #'unsupported operation' ) includes: errorCode) or: [
+		 anOperation id ~= 0 and: [ #( #'not found' #'inappropriate operation' ) includes: errorCode ] ]) ifTrue: [
+		anOperation failed: errorCode.
+		^ self resumedKitFailure: errorCode operation: anOperation ].
 	anOperation close.
 	^ SQLiteFailure on: errorCode
+]
+
+{ #category : '*SQLite-Callbacks' }
+SQLitePrimitives class >> resumedKitFailure: errorCode operation: anOperation [
+	"The error of the callback kit that anOperation signalled was resumed (the debugger's Proceed): the operation was closed before the signal, so the library call of the batch was aborted or never ran, and the statement cannot go on with it: signal CallbackKitAborted, which says so (the kit's own error answers the resumption value, which SQLite cannot take as a status)"
+
+	^ (CallbackKitAborted new operation: anOperation) signal:
+		  'the operation of the batch was closed by an error of the callback kit (' , errorCode printString
+		  , ') that was resumed: the statement cannot go on with it'
 ]
 
 { #category : '*SQLite-Callbacks' }

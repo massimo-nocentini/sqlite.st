@@ -241,6 +241,24 @@ SQLiteCallbackTest >> testBadAnswers [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testBadAnswerResumed [
+	"A CallbackKitBadAnswer resumed (as the debugger's Proceed does): the batch's operation was closed before the signal, so CallbackKitAborted follows and says why (not a MessageNotUnderstood of the statement); nothing stays live and the connection works on"
+
+	| error |
+	db createFunction: 'big' arguments: 1 do: [ :x | 2 raisedTo: 70 ].
+	error := [
+	         [ db rowsOf: 'SELECT big(x) FROM t' ]
+		         on: CallbackKitBadAnswer
+		         do: [ :e | e resumeUnchecked: nil ] ]
+		         on: Error
+		         do: [ :e | e ].
+	self assert: error class equals: CallbackKitAborted.
+	self assert: (error messageText includesSubstring: 'resumed').
+	self assertNoLiveOperation.
+	self assert: (db valueOf: 'SELECT count(*) FROM t') equals: 3
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testCloseAndReleaseFromABlockRefused [
 
 	| statement errors |
