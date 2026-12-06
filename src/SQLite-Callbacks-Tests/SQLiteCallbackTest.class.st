@@ -117,6 +117,65 @@ SQLiteCallbackTest >> testAggregate [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testAggregateFinalNotAskedAfterAnAbnormalEnd [
+	"An aggregate's final: block is not asked when its statement ends abnormally: a timeout, the progress block's false, a bad UTF-8 row in #strict mode (the fetch resets the statement with a window's group open); its error cannot replace the real one (agy u6 A3). A runtime SQL error inside the step is SQLite's own halt: there final: runs (documented in createAggregate:...), and the SQL error is signalled when final: does not fail"
+
+	| finals error st |
+	finals := OrderedCollection new.
+	db execute: 'CREATE TABLE n(x INTEGER); INSERT INTO n WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300000) SELECT x FROM c'.
+	db
+		createAggregate: 'mysum'
+		arguments: 1
+		init: 0
+		step: [ :acc :x | acc + x ]
+		final: [ :acc |
+			finals add: acc.
+			Error signal: 'raised in final:' ].
+	"a timeout (of SQLite's time)"
+	db timeout: 30 milliSeconds.
+	error := [ db valueOf: 'SELECT mysum(a.x) FROM n a, (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) b' ] on: Error do: [ :e | e ].
+	self assert: error class equals: SQLiteTimeout.
+	db timeout: nil.
+	"the progress block's false"
+	db progressEvery: 1 do: [ false ].
+	error := [ db valueOf: 'SELECT mysum(x) FROM n' ] on: Error do: [ :e | e ].
+	self assert: error class equals: SQLiteInterrupted.
+	db progressEvery: 1 do: nil.
+	self assert: finals isEmpty.
+	"a bad UTF-8 row in #strict mode, a window's group open"
+	db
+		createAggregate: 'wsum'
+		arguments: 1
+		init: 0
+		step: [ :acc :x | acc + x ]
+		inverse: [ :acc :x | acc - x ]
+		value: [ :acc | acc ]
+		final: [ :acc |
+			finals add: acc.
+			Error signal: 'raised in final:' ].
+	db execute: 'CREATE TABLE u8(x INTEGER, s TEXT); INSERT INTO u8 VALUES (1, ''a''), (2, CAST(x''FF'' AS TEXT)), (3, ''c''), (4, ''d'')'.
+	st := db prepare: 'SELECT x, s, wsum(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM u8'.
+	st textMode: #strict.
+	error := [ st cursor upToEnd ] on: Error do: [ :e | e ].
+	self assert: error class equals: SQLiteTextError.
+	self assert: finals isEmpty.
+	"a runtime SQL error: SQLite's halt runs final:, here answering, and the SQL error is signalled"
+	db
+		createAggregate: 'mysum'
+		arguments: 1
+		init: 0
+		step: [ :acc :x | acc + x ]
+		final: [ :acc |
+			finals add: acc.
+			acc ].
+	error := [ db valueOf: 'SELECT mysum(CASE WHEN x = 500 THEN abs(-9223372036854775807 - 1) ELSE x END) FROM n' ] on: Error do: [ :e | e ].
+	self assert: (error isKindOf: SQLiteError).
+	self assert: (error messageText includesSubstring: 'overflow').
+	self assert: (db valueOf: 'SELECT mysum(x) FROM n WHERE x <= 10') equals: 55.
+	self assertNoLiveOperation
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testAggregateAcrossBatchEndsAndSlices [
 	"GROUP BY over an index in group order, 7 rows a batch and slices of 1 ms that the step's delays end: the results are sum()'s. (SQLite runs every step of a group inside the one sqlite3_step that answers the group before it, so a batch, which ends between two rows, never cuts a group: a window's accumulator does span batches, testWindowFunction)"
 
@@ -394,6 +453,37 @@ SQLiteCallbackTest >> testCollation [
 	db execute: 'CREATE INDEX cr ON c(s COLLATE reversed)'.
 	self assert: (self column: 'SELECT s FROM c INDEXED BY cr ORDER BY s COLLATE reversed') equals: ((self column: 'SELECT s FROM c') asSortedCollection: [ :a :b | a reversed <= b reversed ]) asArray.
 	self assert: (db valueOf: 'PRAGMA integrity_check') equals: 'ok'
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testCollationAbortDeliversNoRow [
+	"A collation that fails at its first comparison of a small ORDER BY (one row a batch): SQLite answers the comparisons left 0 and reaches a row while the image closes the operation. The plugin puts no row into the batch (the close never calls the sink) and resets the statement itself: it is no longer busy before sqlite.st resets it at its next use (agy u6 A4)"
+
+	| calls values statement handle caught |
+	db execute: 'CREATE TABLE five(s TEXT); INSERT INTO five VALUES (''d''), (''b''), (''e''), (''a''), (''c'')'.
+	calls := 0.
+	db createCollation: 'c' do: [ :a :b |
+		calls := calls + 1.
+		calls = 1 ifTrue: [
+			values := db callbacks runningOperations last buffers first.
+			statement := (db callbacks instVarNamed: #running) last value.
+			handle := statement handle.
+			1 / 0 ].
+		(a compare: b) - 2 ].
+	db currentLimits rowsPerBatch: 1.
+	statement := db prepare: 'SELECT s FROM five ORDER BY s COLLATE c'.
+	caught := [
+	          statement cursor upToEnd.
+	          nil ]
+		          on: ZeroDivide
+		          do: [ :e | e class ].
+	self assert: caught equals: ZeroDivide.
+	self assert: calls equals: 1.
+	self assertNoLiveOperation.
+	self assert: (values allSatisfy: [ :each | each isNil ]).
+	self deny: ((SQLitePrimitives primStatementInfo: handle) at: 6).
+	self assert: (db valueOf: 'SELECT count(*) FROM five') equals: 5.
+	self assert: (statement cursor upToEnd collect: [ :row | row at: 1 ]) asArray equals: #( 'a' 'b' 'c' 'd' 'e' )
 ]
 
 { #category : 'tests' }
