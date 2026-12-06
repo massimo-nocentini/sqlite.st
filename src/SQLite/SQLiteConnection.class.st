@@ -1087,7 +1087,7 @@ SQLiteConnection >> apply: aChangeset [
 
 { #category : 'sessions' }
 SQLiteConnection >> apply: aChangeset policy: aPolicy [
-	"Apply aChangeset (a SQLiteChangeset, or the ByteArray of one) with the conflict policy aPolicy, in C: no Smalltalk runs inside the apply, and my timeout bounds it (a cut apply leaves nothing; inside a transaction, a cut that lands in one of its writes rolls the whole transaction back, as for any cut write: see the transactionRolledBack of the error).  aPolicy logs the conflicts (its log).  Answer the number of conflicts seen; a policy that aborts signals a SQLiteError with the code 4 (ABORT), and nothing is applied"
+	"Apply aChangeset (a SQLiteChangeset, or the ByteArray of one) with the conflict policy aPolicy, in C: no Smalltalk runs inside the apply (with blocks of the image, the group Callbacks: an authorizer answers deny there, SQLiteAuth, a table whose key uses a collation of the image is not applied, SQLiteError 'query aborted', and a progress block does not run), and my timeout bounds it (a cut apply leaves nothing; inside a transaction, a cut that lands in one of its writes rolls the whole transaction back, as for any cut write: see the transactionRolledBack of the error).  aPolicy logs the conflicts (its log).  Answer the number of conflicts seen; a policy that aborts signals a SQLiteError with the code 4 (ABORT), and nothing is applied"
 
 	| bytes |
 	bytes := (aChangeset isKindOf: SQLiteChangeset)
@@ -1125,7 +1125,7 @@ SQLiteConnection >> apply: aChangeset policy: aPolicy [
 					           setCode: -1 extendedCode: -1;
 					           elapsed: (Duration milliSeconds: (header at: 3) // 1000);
 					           yourself ]
-			           ifFalse: [ self errorOfAnswer: answer ].
+			           ifFalse: [ self errorOutsideOperations: (self errorOfAnswer: answer) ].
 		  ((error isKindOf: SQLiteBusy) and: [ (header at: 5) = 0 and: [ answer = 517 or: [ self holdsTransactionLock ] ] ]) ifTrue: [
 			  error mustRollback: true ].
 		  error transactionRolledBack: ((header at: 5) = 0 and: [ (header at: 6) = 1 ]).
@@ -1246,6 +1246,16 @@ SQLiteConnection >> deserialize: aByteArray readOnly: aBoolean [
 		  answer sqliteFailed ifTrue: [ ^ answer signal ].
 		  answer = 0 ifFalse: [ ^ self signal: (self errorOfAnswer: answer) ].
 		  self ]
+]
+
+{ #category : 'private' }
+SQLiteConnection >> errorOutsideOperations: anError [
+	"anError of a call that runs SQLite without the callback kit (a session's attach and changeset, an apply), whose queries cannot ask the image: with my authorizer of the image (the group Callbacks), SQLite's SQLiteAuth means that it could not be asked, which its text says"
+
+	(callbacks notNil and: [ (anError isKindOf: SQLiteAuth) and: [ callbacks hasAuthorizer ] ]) ifTrue: [
+		anError messageText: anError messageText asString
+			, ' (the authorizer of the image cannot be asked inside a session''s attach or changeset or a changeset apply, which run without the callback kit: SQLite takes it as a denial; remove the authorizer around the call)' ].
+	^ anError
 ]
 
 { #category : 'private' }

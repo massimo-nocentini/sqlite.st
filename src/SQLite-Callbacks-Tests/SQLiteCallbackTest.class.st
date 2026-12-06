@@ -886,6 +886,36 @@ SQLiteCallbackTest >> testRowLargerThanTheFreeMemory [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testSessionsAndApplyRunWithoutTheKit [
+	"A session's changeset and an apply run without the callback kit: SQLite's queries inside them cannot ask the image, so an authorizer of the image, even one that allows everything, answers deny there, and the SQLiteAuth says why; without the authorizer around the call they work (agy u6 N2: documented, not routed through the kit)"
+
+	| session changeset error replica |
+	db execute: 'CREATE TABLE kv(k PRIMARY KEY, v)'.
+	session := db newSession.
+	session attach: 'kv'.
+	db execute: 'INSERT INTO kv VALUES (1, ''one''), (2, ''two'')'.
+	db authorizer: [ :action | #ok ].
+	error := [ session changeset ] on: SQLiteAuth do: [ :e | e ].
+	self assert: error class equals: SQLiteAuth.
+	self assert: (error messageText includesSubstring: 'cannot be asked').
+	db authorizer: nil.
+	changeset := session changeset.
+	self assert: changeset bytes size > 0.
+	session close.
+	replica := self memory.
+	replica execute: 'CREATE TABLE kv(k PRIMARY KEY, v)'.
+	replica authorizer: [ :action | #ok ].
+	error := [ replica apply: changeset ] on: SQLiteAuth do: [ :e | e ].
+	self assert: error class equals: SQLiteAuth.
+	self assert: (error messageText includesSubstring: 'cannot be asked').
+	self assert: (replica valueOf: 'SELECT count(*) FROM kv') equals: 0.
+	replica authorizer: nil.
+	replica apply: changeset.
+	self assert: (replica valueOf: 'SELECT count(*) FROM kv') equals: 2.
+	replica close
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testStatementCollectedInsideAProgressBlockIsReleasedAfterIt [
 	"A statement collected while a progress block of its connection runs: the plugin refuses its finalizer's release (the connection is the block's), which SQLiteHandleFinalizer keeps and releases when the operation ends, not at the connection's close"
 

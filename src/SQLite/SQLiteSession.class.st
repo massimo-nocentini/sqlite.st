@@ -8,6 +8,8 @@ I record the changes made through my connection to the tables I am attached to (
 - `close`.
 
 A table needs a PRIMARY KEY to be recorded. A session records what my connection changes, not what other connections do. Closing my connection closes me.
+
+On a connection with blocks of the image (the group Callbacks), `attach:` and `changeset` run without the callback kit: SQLite's queries inside them cannot ask the image, so an authorizer of the image answers deny there (`SQLiteAuth`, whose text says so: remove the authorizer around the call) and a progress block does not run.
 "
 Class {
 	#name : 'SQLiteSession',
@@ -53,7 +55,7 @@ SQLiteSession >> attachTable: aStringOrNil [
 		self checkUsable.
 		answer := SQLitePrimitives primSessionAttach: handle table: aStringOrNil.
 		answer sqliteFailed ifTrue: [ ^ answer signal ].
-		answer = 0 ifFalse: [ ^ connection signal: (connection errorOfAnswer: answer) ] ]
+		answer = 0 ifFalse: [ ^ connection signal: (connection errorOutsideOperations: (connection errorOfAnswer: answer)) ] ]
 ]
 
 { #category : 'changesets' }
@@ -70,7 +72,7 @@ SQLiteSession >> changesetPatchset: aBoolean [
 		  self checkUsable.
 		  answer := SQLitePrimitives primSessionChangeset: handle patchset: aBoolean.
 		  answer sqliteFailed ifTrue: [ ^ answer signal ].
-		  answer class == ByteArray ifFalse: [ ^ connection signal: (connection errorOfAnswer: answer) ].
+		  answer class == ByteArray ifFalse: [ ^ connection signal: (connection errorOutsideOperations: (connection errorOfAnswer: answer)) ].
 		  SQLiteChangeset bytes: answer ]
 ]
 
