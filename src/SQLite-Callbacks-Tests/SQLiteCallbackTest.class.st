@@ -1511,3 +1511,11 @@ SQLiteCallbackTest >> testWindowFunction [
 	"as a plain aggregate too"
 	self assert: (db valueOf: 'SELECT wsum(x) FROM w') equals: (db valueOf: 'SELECT sum(x) FROM w')
 ]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testResumeOfANonOperationIsRefused [
+	"The kit's resume sent by hand with something that is not a CallbackKitOperation signals CallbackKitError (agy's review of workflow 5, cbkit A9: MessageNotUnderstood)"
+
+	#( nil 42 ) do: [ :each |
+		self should: [ SQLitePrimitives primCallbackResume: each answer: 1 ] raise: CallbackKitError ]
+]
