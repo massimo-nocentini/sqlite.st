@@ -1148,6 +1148,50 @@ SQLiteCallbackTest >> testApplyToACollatedKeyIsUndone [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testApplyToACollatedKeyKeepsTheCallersSavepoints [
+	"The undo of an apply stopped by a collation of the image reaches only the apply's own writes, whatever the names of the caller's savepoints: one named changeset_apply as SQLite's own savepoint of the apply is, one named as the plugin's, and others, keep their writes and can be released (agy's review of workflow 5, cbkit A4: the undo rolled back and released the caller's changeset_apply)"
+
+	| source changeset replica error |
+	source := self memory.
+	source execute: 'CREATE TABLE kv(k TEXT PRIMARY KEY, v)'.
+	changeset := source trackChangesDuring: [ source execute: 'INSERT INTO kv VALUES (''a'', 1), (''b'', 2)' ].
+	source close.
+	replica := self memory.
+	replica createCollation: 'backwards' do: [ :a :b | (b compare: a) - 2 ].
+	replica execute: 'CREATE TABLE kv(k TEXT PRIMARY KEY COLLATE backwards, v); CREATE TABLE keep(x)'.
+	replica execute: 'INSERT INTO kv VALUES (''z'', 0)'.
+	#( 'changeset_apply' 'pharo_sqlite_plugin_apply' 'mine' ) do: [ :name |
+		replica execute: 'DELETE FROM keep'.
+		replica execute: 'BEGIN'.
+		replica execute: 'INSERT INTO keep VALUES (1)'.
+		replica execute: 'SAVEPOINT ' , name.
+		replica execute: 'INSERT INTO keep VALUES (2)'.
+		error := [ replica apply: changeset ] on: SQLiteError do: [ :e | e ].
+		self assert: (error isKindOf: SQLiteError).
+		self assert: error code equals: 4.
+		self assert: ((replica rowsOf: 'SELECT x FROM keep ORDER BY x') collect: [ :row | row first ]) asArray equals: #( 1 2 ).
+		replica execute: 'RELEASE ' , name.
+		replica execute: 'COMMIT'.
+		self deny: replica isInTransaction.
+		self assert: ((replica rowsOf: 'SELECT x FROM keep ORDER BY x') collect: [ :row | row first ]) asArray equals: #( 1 2 ).
+		self assert: (replica valueOf: 'SELECT count(*) FROM kv') equals: 1 ].
+	"a successful apply inside the caller's savepoint of SQLite's name"
+	replica execute: 'BEGIN'.
+	replica execute: 'SAVEPOINT changeset_apply'.
+	source := self memory.
+	source execute: 'CREATE TABLE plain(k PRIMARY KEY, v)'.
+	changeset := source trackChangesDuring: [ source execute: 'INSERT INTO plain VALUES (1, 2)' ].
+	source close.
+	replica execute: 'CREATE TABLE plain(k PRIMARY KEY, v)'.
+	replica apply: changeset.
+	replica execute: 'RELEASE changeset_apply'.
+	replica execute: 'COMMIT'.
+	self assert: (replica valueOf: 'SELECT v FROM plain WHERE k = 1') equals: 2.
+	self assert: (replica valueOf: 'PRAGMA integrity_check') equals: 'ok'.
+	replica close
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testAttachUnderAnAuthorizer [
 	"A session's attach: under an authorizer of the image works (the session reads the table's schema at its first change, inside the operation of that statement, where the authorizer is asked); its changeset, which runs without the kit, cannot ask it: SQLiteAuth, explained (agy w4 A4: the attach under an authorizer was untested)"
 
