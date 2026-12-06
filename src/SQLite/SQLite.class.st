@@ -181,13 +181,18 @@ SQLite class >> pluginInfo [
 
 { #category : 'plugin' }
 SQLite class >> releaseAll [
-	"Close every connection of the plugin (each with its statements, blobs, backups and sessions): every object made before is closed (SQLiteClosed with the reason #released). Answer the number of connections closed"
+	"Close every connection of the plugin (each with its statements, blobs, backups and sessions): every object made before is closed (SQLiteClosed with the reason #released). Answer the number of connections closed.
+	While a block of the image runs inside SQLite (the group Callbacks: a process stopped in a function, a collation, an authorizer or a progress block, on any connection), the plugin refuses: SQLiteMisuse, and nothing is closed"
 
 	| answer |
 	SQLitePrimitives ensureAvailable.
-	SQLiteRegistry forgetAll: #released.
 	answer := SQLitePrimitives primReleaseAll.
-	answer sqliteFailed ifTrue: [ ^ answer signal ].
+	answer sqliteFailed ifTrue: [
+		answer isBusyWithBlock ifTrue: [
+			^ (SQLiteMisuse new setCode: 21 extendedCode: 21) signal:
+				  'a block of the image runs inside SQLite (a function, collation, authorizer or progress block of a connection): SQLite releaseAll closes nothing until it ends' ].
+		^ answer signal ].
+	SQLiteRegistry forgetAll: #released.
 	^ answer
 ]
 

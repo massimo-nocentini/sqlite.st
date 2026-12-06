@@ -533,6 +533,25 @@ SQLiteCallbackTest >> testReopenRegistersTheBlocksAgain [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testReleaseAllWhileABlockRuns [
+	"SQLite releaseAll while a block runs inside SQLite (here: from the block itself) is refused before anything changes: SQLiteMisuse, every connection stays open and usable, and the statement of the block ends normally"
+
+	| other errors |
+	other := self open: 'other.db'.
+	other execute: 'CREATE TABLE o(x INTEGER); INSERT INTO o VALUES (7)'.
+	errors := OrderedCollection new.
+	db createFunction: 'probe' arguments: 1 do: [ :x |
+		x = 2 ifTrue: [ errors add: ([ SQLite releaseAll ] on: SQLiteError do: [ :e | e class ]) ].
+		x ].
+	self assert: (self column: 'SELECT probe(x) FROM t ORDER BY x') equals: #( 1 2 3 ).
+	self assert: errors asArray equals: { SQLiteMisuse }.
+	self assert: db isOpen.
+	self assert: other isOpen.
+	self assert: (other valueOf: 'SELECT x FROM o') equals: 7.
+	self assert: (db valueOf: 'SELECT count(*) FROM t') equals: 3
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testRemoveAndReplace [
 
 	db createFunction: 'f' arguments: 1 do: [ :x | x + 1 ].
