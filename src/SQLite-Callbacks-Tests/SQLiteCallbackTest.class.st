@@ -1116,7 +1116,7 @@ SQLiteCallbackTest >> testTamperedDestinationsAreRefused [
 	#( #bytes #array #nil #readOnlyCopy #readOnly ) do: [ :mode |
 		| done error |
 		done := false.
-		readOnly := (Array new: 1024) beReadOnlyObject.
+		readOnly := (Array new: 1024) beReadOnlyObject; yourself.
 		db createFunction: 'f' arguments: 1 do: [ :x |
 			done ifFalse: [
 				| buffers |
