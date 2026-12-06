@@ -328,6 +328,28 @@ SQLiteCallbackTest >> testBlobSessionAndBackupCannotUseTheirConnection [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testAuthorizerErrorInTheRestLeaksNoStatement [
+	"An authorizer that fails while newStatement: prepares the rest of SQL holding two statements (to refuse the second): the error reaches the caller, and the first statement, already prepared, is released in the plugin, not left there until the connection closes (agy u6 A5)"
+
+	| armed live error |
+	db execute: 'CREATE TABLE t2(y)'.
+	armed := false.
+	db authorizer: [ :action :table |
+		(armed and: [ table = 't2' ]) ifTrue: [ 1 / 0 ].
+		#ok ].
+	3 timesRepeat: [ Smalltalk garbageCollect ].
+	live := SQLite statistics at: #liveStatements.
+	armed := true.
+	error := [ db prepare: 'SELECT x FROM t; SELECT y FROM t2' ] on: ZeroDivide do: [ :e | e ].
+	armed := false.
+	self assert: error class equals: ZeroDivide.
+	3 timesRepeat: [ Smalltalk garbageCollect ].
+	self assert: (SQLite statistics at: #liveStatements) equals: live.
+	self should: [ db prepare: 'SELECT x FROM t; SELECT y FROM t2' ] raise: SQLiteArgumentError.
+	self assert: (SQLite statistics at: #liveStatements) equals: live
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testBackend [
 
 	| info |

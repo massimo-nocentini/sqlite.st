@@ -576,11 +576,14 @@ SQLiteConnection >> newStatement: sql [
 	answer = 0 ifTrue: [ ^ SQLiteArgumentError signal: 'no statement in ' , sql printString value: sql ].
 	(info at: 1) < sql size ifTrue: [
 		rest := sql copyFrom: (info at: 1) + 1 to: sql size.
+		"(a block of the image, an authorizer, may fail while the rest is prepared: the first statement is released then too)"
+		[
 		(self prepare: rest from: 0 info: (WordArray new: 8) sql: rest ifError: [ -1 ]) in: [ :more |
 			more = 0 ifFalse: [
 				(SQLitePrimitives isHandle: more) ifTrue: [ SQLitePrimitives primRelease: more ].
 				SQLitePrimitives primRelease: answer.
-				^ SQLiteArgumentError signal: 'more than one statement in ' , sql printString value: sql ] ] ].
+				^ SQLiteArgumentError signal: 'more than one statement in ' , sql printString value: sql ] ] ] ifCurtailed: [
+			SQLitePrimitives primRelease: answer ] ].
 	^ SQLiteStatement
 		  connection: self
 		  handle: answer
