@@ -157,21 +157,30 @@ SQLiteCursor >> fetchFromPlugin [
 
 { #category : 'private' }
 SQLiteCursor >> giveBackStatement [
-	"My statement goes back where it came from (once); a statement of a previous session of the image is only marked closed (its handle is stale)"
+	"My statement goes back where it came from (once); a statement of a previous session of the image is only marked closed (its handle is stale). It leaves me under my connection's Mutex, where it is reset: while I wait for the Mutex, another process may open a cursor on a prepared statement (#keep) of mine, which counts me as gone once I am closed (SQLiteStatement>>#checkNoCursor), and then the statement is that cursor's: I neither reset it under that cursor nor give it back"
 
 	| s |
 	s := statement ifNil: [ ^ self ].
 	statement := nil.
-	s cursorClosed: self.
-	(s isClosed or: [ SQLitePrimitives isAvailable not ]) ifTrue: [ ^ self ].
+	(s isClosed or: [ SQLitePrimitives isAvailable not ]) ifTrue: [
+		s cursorClosed: self.
+		^ self ].
 	s isOfThisSession ifFalse: [
+		s cursorClosed: self.
 		s markClosed: #restart.
 		^ self ].
 	columns ifNil: [ columns := s columns ].
+	[
 	connection critical: [
-		returnTo = #release ifTrue: [ ^ s release ].
-		returnTo = #keep ifTrue: [ ^ s resetIfRunning ].
-		returnTo checkIn: s ]
+		(s cursorClosed: self) ifTrue: [
+			returnTo = #release
+				ifTrue: [ s release ]
+				ifFalse: [
+					returnTo = #keep
+						ifTrue: [ s resetIfRunning ]
+						ifFalse: [ returnTo checkIn: s ] ] ] ] ] ifCurtailed: [
+		"the Mutex not had (SQLiteBusy #inUse after busyTimeout), or the process terminated while it waited: the statement is free, not reset"
+		s cursorClosed: self ]
 ]
 
 { #category : 'enumerating' }

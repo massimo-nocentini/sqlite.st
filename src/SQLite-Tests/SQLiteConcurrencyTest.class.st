@@ -24,6 +24,43 @@ SQLiteConcurrencyTest >> setUp [
 ]
 
 { #category : 'tests' }
+SQLiteConcurrencyTest >> testCursorClosedWhileAnotherOpensTheStatement [
+	"Process A closes a cursor of a prepared statement while a third process holds the connection's Mutex; process B, of higher priority, opens a new cursor on that statement once the Mutex is free, and reads its rows in batches, yielding between them. A's close must not reset the statement under B's cursor when it gets the Mutex: B reads every row once, in order, and the statement is usable afterwards"
+
+	| db statement first second rows doneA doneB failure |
+	db := self memory.
+	db execute: 'CREATE TABLE t(x INTEGER)'.
+	db transaction: [ 1 to: 1000 do: [ :i | db execute: 'INSERT INTO t VALUES (?)' with: { i } ] ].
+	statement := db prepare: 'SELECT x FROM t ORDER BY x'.
+	first := statement cursorWith: #(  ).
+	first next.
+	rows := OrderedCollection new.
+	doneA := Semaphore new.
+	doneB := Semaphore new.
+	db critical: [
+		[
+		[
+		db critical: [
+			second := statement cursorWith: #(  ).
+			rows add: second next first ].
+		second do: [ :row |
+			rows add: row first.
+			rows size \\ 100 = 0 ifTrue: [ (Delay forMilliseconds: 2) wait ] ] ]
+			on: Error
+			do: [ :error | failure := error ].
+		doneB signal ] forkAt: Processor activePriority + 2.
+		[
+		first close.
+		doneA signal ] forkAt: Processor activePriority + 1 ].
+	self deny: (doneA waitTimeoutSeconds: 10).
+	self deny: (doneB waitTimeoutSeconds: 10).
+	self assert: failure isNil description: [ failure messageText ].
+	self assert: rows asArray equals: (1 to: 1000) asArray.
+	self deny: statement hasCursor.
+	self assert: ((statement cursorWith: #(  )) next) first equals: 1
+]
+
+{ #category : 'tests' }
 SQLiteConcurrencyTest >> testInterleavedCursors [
 	| results done |
 	db limits: (db limits rowsPerBatch: 7; yourself).

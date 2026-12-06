@@ -148,9 +148,9 @@ SQLiteStatement >> bindValues: values [
 
 { #category : 'private' }
 SQLiteStatement >> checkNoCursor [
-	"Signal SQLiteMisuse when a cursor of mine is live: two cursors never share a statement"
+	"Signal SQLiteMisuse when a cursor of mine is live: two cursors never share a statement. A cursor that is closed but still waits for the connection's Mutex to give me back (SQLiteCursor>>#giveBackStatement) is not live: the new cursor takes me, and the closed one leaves me alone"
 
-	cursor ifNotNil: [ ^ (SQLiteMisuse new setCode: 21 extendedCode: 21) signal: 'the statement has a live cursor already' ]
+	self hasCursor ifTrue: [ ^ (SQLiteMisuse new setCode: 21 extendedCode: 21) signal: 'the statement has a live cursor already' ]
 ]
 
 { #category : 'private' }
@@ -211,7 +211,11 @@ SQLiteStatement >> cursor [
 
 { #category : 'private' }
 SQLiteStatement >> cursorClosed: aCursor [
-	cursor == aCursor ifTrue: [ cursor := nil ]
+	"aCursor gives me back: true when it was my cursor (then I have none), false when another cursor took me since aCursor closed"
+
+	cursor == aCursor ifFalse: [ ^ false ].
+	cursor := nil.
+	^ true
 ]
 
 { #category : 'running' }
@@ -406,7 +410,9 @@ SQLiteStatement >> handle [
 
 { #category : 'testing' }
 SQLiteStatement >> hasCursor [
-	^ cursor notNil
+	"Whether a cursor of mine is live (a closed one that still waits to give me back is not)"
+
+	^ cursor notNil and: [ cursor isClosed not ]
 ]
 
 { #category : 'private' }
