@@ -669,6 +669,40 @@ SQLiteCallbackTest >> testStatementCollectedInsideAProgressBlockIsReleasedAfterI
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testTamperedDestinationsAreRefused [
+	"A block that changes the destinations of its batch (the operation's private buffers, reached here with instVarNamed:) cannot make the plugin write a row elsewhere: the resend checks them as the first send did (values a mutable Array with room for the batch, the wide prototype an empty words object, not nil), the batch signals CallbackKitError and nothing is written; the connection works on (agy u6 A1: UCS-4 into an 8-byte ByteArray, code points into an Array, rows into a read-only Array)"
+
+	| wide readOnly |
+	wide := String new: 8 withAll: (Character value: 16r20AC).
+	db execute: 'INSERT INTO t VALUES (4, ?)' with: { wide }.
+	#( #bytes #array #nil #readOnlyCopy #readOnly ) do: [ :mode |
+		| done error |
+		done := false.
+		readOnly := (Array new: 1024) beReadOnlyObject.
+		db createFunction: 'f' arguments: 1 do: [ :x |
+			done ifFalse: [
+				| buffers |
+				done := true.
+				buffers := db callbacks runningOperations last instVarNamed: #buffers.
+				mode = #bytes ifTrue: [ buffers at: 3 put: ByteArray new ].
+				mode = #array ifTrue: [ buffers at: 3 put: Array new ].
+				mode = #nil ifTrue: [ buffers at: 3 put: nil ].
+				mode = #readOnlyCopy ifTrue: [ buffers at: 1 put: readOnly ].
+				mode = #readOnly ifTrue: [ (buffers at: 1) beReadOnlyObject ] ].
+			x ].
+		error := [ db rowsOf: 'SELECT f(x), s FROM t' ]
+			         on: Error
+			         do: [ :e | e ].
+		self assert: (error isKindOf: Error) description: mode.
+		mode = #readOnly ifFalse: [ self assert: error class == CallbackKitError description: mode ].
+		self assert: (readOnly allSatisfy: [ :each | each isNil ]) description: mode.
+		self assertNoLiveOperation.
+		db removeFunction: 'f' arguments: 1 ].
+	self assert: (self column: 'SELECT s FROM t WHERE x = 4') equals: { wide }.
+	self assert: (db valueOf: 'PRAGMA integrity_check') equals: 'ok'
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testTerminateTheCallerInsideABlock [
 
 	| entered process |
