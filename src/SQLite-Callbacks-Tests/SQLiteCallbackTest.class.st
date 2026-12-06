@@ -176,6 +176,42 @@ SQLiteCallbackTest >> testAggregateFinalNotAskedAfterAnAbnormalEnd [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testAggregateFinalRestartedAndAValueInit [
+	"The Restart of the request in the debugger while an aggregate's final: runs evaluates final: again with the same accumulator (it goes once final: answered); init: an Association is a value, not a block to evaluate (agy u6 A14: 0 instead of 6, and the Association's value)"
+
+	| n finals ctx sem done process result |
+	n := 0.
+	finals := OrderedCollection new.
+	sem := Semaphore new.
+	done := Semaphore new.
+	db
+		createAggregate: 'mysum'
+		arguments: 1
+		init: 0
+		step: [ :acc :x | acc + x ]
+		final: [ :acc |
+			n := n + 1.
+			finals add: acc.
+			n = 1 ifTrue: [
+				ctx := thisContext findContextSuchThat: [ :c | c selector == #answerPendingRequest ].
+				sem signal.
+				Processor activeProcess suspend ].
+			acc ].
+	process := [
+	           result := db valueOf: 'SELECT mysum(x) FROM t'.
+	           done signal ] fork.
+	self wait: sem.
+	self assert: (process popTo: ctx) identicalTo: ctx.
+	process restartTop.
+	process resume.
+	self wait: done.
+	self assert: result equals: 6.
+	self assert: finals asArray equals: #( 6 6 ).
+	db createAggregate: 'firstpair' arguments: 1 init: #a -> 1 step: [ :acc :x | acc ] final: [ :acc | acc printString ].
+	self assert: (db valueOf: 'SELECT firstpair(x) FROM t') equals: (#a -> 1) printString
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testAggregateAcrossBatchEndsAndSlices [
 	"GROUP BY over an index in group order, 7 rows a batch and slices of 1 ms that the step's delays end: the results are sum()'s. (SQLite runs every step of a group inside the one sqlite3_step that answers the group before it, so a batch, which ends between two rows, never cuts a group: a window's accumulator does span batches, testWindowFunction)"
 
@@ -835,6 +871,32 @@ SQLiteCallbackTest >> testReleaseAllWhileABlockRuns [
 	self assert: other isOpen.
 	self assert: (other valueOf: 'SELECT x FROM o') equals: 7.
 	self assert: (db valueOf: 'SELECT count(*) FROM t') equals: 3
+]
+
+{ #category : 'tests' }
+SQLiteCallbackTest >> testNamesDifferOutsideASCII [
+	"SQLite folds the case of ASCII letters only: functions 'É' and 'é' are two functions with their own blocks, collations too; 'A' and 'a' name one (agy u6 A12: they shared a key, and an unrelated block ran)"
+
+	| up low |
+	up := String with: (Character value: 16rC9).
+	low := String with: (Character value: 16rE9).
+	db createFunction: up arguments: 1 do: [ :x | 'upper' ].
+	db createFunction: low arguments: 1 do: [ :x | 'lower' ].
+	db createFunction: 'other' arguments: 1 do: [ :x | 'other' ].
+	self assert: (db valueOf: 'SELECT ' , up , '(1)') equals: 'upper'.
+	self assert: (db valueOf: 'SELECT ' , low , '(1)') equals: 'lower'.
+	self assert: (db hasCallbackFunction: up arguments: 1).
+	self assert: (db removeFunction: up arguments: 1).
+	self assert: (db valueOf: 'SELECT ' , low , '(1)') equals: 'lower'.
+	db createFunction: 'Twice' arguments: 1 do: [ :x | x * 2 ].
+	db createFunction: 'TWICE' arguments: 1 do: [ :x | x * 3 ].
+	self assert: (db valueOf: 'SELECT twice(2)') equals: 6.
+	self assert: (db removeFunction: 'twice' arguments: 1).
+	self deny: (db hasCallbackFunction: 'Twice' arguments: 1).
+	db createCollation: up do: [ :a :b | (b compare: a) - 2 ].
+	db createCollation: low do: [ :a :b | (a compare: b) - 2 ].
+	self assert: (self column: 'SELECT s FROM t ORDER BY s COLLATE ' , up) equals: #( 'c' 'b' 'a' ).
+	self assert: (self column: 'SELECT s FROM t ORDER BY s COLLATE ' , low) equals: #( 'a' 'b' 'c' )
 ]
 
 { #category : 'tests' }

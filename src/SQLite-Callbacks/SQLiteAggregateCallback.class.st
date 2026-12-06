@@ -47,8 +47,11 @@ SQLiteAggregateCallback >> apply: aBlock to: accumulator with: request [
 
 { #category : 'private' }
 SQLiteAggregateCallback >> initialAccumulator [
+	"init evaluated when it is a block, else as it is (an Association is a value too)"
 
-	^ init value
+	^ init isBlock
+		  ifTrue: [ init value ]
+		  ifFalse: [ init ]
 ]
 
 { #category : 'testing' }
@@ -80,7 +83,12 @@ SQLiteAggregateCallback >> valueWithArguments: request [
 	kind = 1 ifTrue: [
 		accumulators at: id put: (self apply: step to: (accumulators at: id ifAbsent: [ self initialAccumulator ]) with: request).
 		^ nil ].
-	kind = 2 ifTrue: [ ^ callbacks resultOf: (final value: (accumulators removeKey: id ifAbsent: [ self initialAccumulator ])) ].
+	kind = 2 ifTrue: [
+		"(the accumulator goes once final answered: a Restart of the request in the debugger finds it again)"
+		| result |
+		result := callbacks resultOf: (final value: (accumulators at: id ifAbsent: [ self initialAccumulator ])).
+		accumulators removeKey: id ifAbsent: [ nil ].
+		^ result ].
 	kind = 3 ifTrue: [ ^ callbacks resultOf: (valueBlock value: (accumulators at: id ifAbsent: [ self initialAccumulator ])) ].
 	accumulators at: id put: (self apply: inverse to: (accumulators at: id ifAbsent: [ self initialAccumulator ]) with: request).
 	^ nil

@@ -2,7 +2,7 @@
 I hold the blocks of the image that SQLite runs on one `SQLiteConnection` (its `callbacks`, made at its first registration: `createFunction:arguments:do:` and the others of the group `Callbacks`), and I run its statements through the callback kit (vm-plugins-primitives.st, group `Callbacks`; pharo-vm `docs/CallbackKit.md` and `docs/SQLite.md`).
 
 - `registry`: a `CallbackKitRegistry` of the blocks; the plugin keeps only their indices (tags);
-- what was registered, so that a `reopen` registers it again (`registerAgain`): the functions by lower-case name and arity, the collations by lower-case name, the authorizer and the progress block;
+- what was registered, so that a `reopen` registers it again (`registerAgain`): the functions by name and arity, the collations by name (the names in lower case for ASCII letters only, as SQLite compares them: `keyOf:`), the authorizer and the progress block;
 - `running`: the operations of the kit that run now on my connection, innermost last, each with the statement it steps (nil for a prepare).
 
 Once a connection has blocks, each prepare and each batch of a statement is one operation of the kit (`prepare:from:timeout:info:`, `step:into:max:limits:header:`): SQLite runs on a C stack of its own, and when it calls a block the primitive answers the operation, `CallbackKitOperation>>#run:` evaluates the block in the calling process, and sends the primitive again with its answer. My connection's `critical:` is held for the whole of it (the statement's batch, or its prepare), so that another process waits for it (`busyTimeout`, then `SQLiteBusy` `#inUse`) while the block of the owner may run statements on the same connection (its Mutex is re-entrant): the statements nest, and so does the plugin's deadline state.
@@ -118,7 +118,7 @@ SQLiteCallbacks >> collation: aName block: aBlock [
 	| name key tag answer old |
 	self checkAvailable.
 	name := self nameOf: aName.
-	key := name asLowercase.
+	key := self keyOf: name.
 	tag := registry add: aBlock.
 	answer := SQLitePrimitives primCreateCollation: connection handle name: name tag: tag.
 	self check: answer tag: tag name: aName.
@@ -178,7 +178,7 @@ SQLiteCallbacks >> function: aName arguments: anInteger flags: flagSymbols kind:
 	name := self nameOf: aName.
 	bits := self flagBitsOf: flagSymbols.
 	key := {
-		       name asLowercase.
+		       (self keyOf: name).
 		       anInteger }.
 	tag := registry add: aCallback.
 	answer := SQLitePrimitives
@@ -216,7 +216,7 @@ SQLiteCallbacks >> hasRunningOperations [
 SQLiteCallbacks >> includesFunction: aName arguments: anInteger [
 
 	^ functions includesKey: {
-			  (self nameOf: aName) asLowercase.
+			  (self keyOf: (self nameOf: aName)).
 			  anInteger }
 ]
 
@@ -235,6 +235,16 @@ SQLiteCallbacks >> isEmpty [
 	"Whether no block is registered"
 
 	^ registry size = 0
+]
+
+{ #category : 'private' }
+SQLiteCallbacks >> keyOf: aName [
+	"The key of a function or a collation name: SQLite compares names ignoring the case of ASCII letters only (sqlite3StrICmp), so 'É' and 'é' are two names, 'A' and 'a' one"
+
+	^ aName collect: [ :each |
+		  (each between: $A and: $Z)
+			  ifTrue: [ each asLowercase ]
+			  ifFalse: [ each ] ]
 ]
 
 { #category : 'private' }
@@ -333,7 +343,7 @@ SQLiteCallbacks >> removeCollation: aName [
 	"Inside critical: remove the collation aName registered here; answer whether there was one"
 
 	| key old answer |
-	key := (self nameOf: aName) asLowercase.
+	key := self keyOf: (self nameOf: aName).
 	old := collations at: key ifAbsent: [ ^ false ].
 	answer := SQLitePrimitives primCreateCollation: connection handle name: old first tag: 0.
 	self check: answer name: aName.
@@ -348,7 +358,7 @@ SQLiteCallbacks >> removeFunction: aName arguments: anInteger [
 
 	| key old answer |
 	key := {
-		       (self nameOf: aName) asLowercase.
+		       (self keyOf: (self nameOf: aName)).
 		       anInteger }.
 	old := functions at: key ifAbsent: [ ^ false ].
 	answer := SQLitePrimitives
