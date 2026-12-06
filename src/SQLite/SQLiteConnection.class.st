@@ -231,17 +231,21 @@ SQLiteConnection >> closeAtQuit [
 
 { #category : 'private' }
 SQLiteConnection >> closeHandle [
-	"Inside critical: release my handle in the plugin (when it belongs to this session) and mark me and my children closed"
+	"Inside critical: release my handle in the plugin (when it belongs to this session) and mark me and my children closed. When the plugin refuses (a block of the image runs inside SQLite on me: the group Callbacks), signal SQLiteMisuse and change nothing: my handle stays open"
 
-	| h |
+	| h answer |
 	h := handle ifNil: [ ^ self ].
+	(session == SQLitePrimitives session and: [ SQLitePrimitives isAvailable ]) ifTrue: [
+		answer := SQLitePrimitives primRelease: h.
+		(answer sqliteFailed and: [ answer isBusyWithBlock ]) ifTrue: [
+			^ (SQLiteMisuse new setCode: 21 extendedCode: 21) signal:
+				  'a block of the image runs inside SQLite on this connection: it cannot be closed or reopened from there' ] ].
 	cache forget.
 	children asArray do: [ :each | each ifNotNil: [ each markClosed: #closed ] ].
 	children := WeakSet new.
 	FinalizationRegistry default remove: self ifAbsent: [ nil ].
 	handle := nil.
-	closeReason := #closed.
-	(session == SQLitePrimitives session and: [ SQLitePrimitives isAvailable ]) ifTrue: [ SQLitePrimitives primRelease: h ]
+	closeReason := #closed
 ]
 
 { #category : 'schema' }
@@ -816,6 +820,7 @@ SQLiteConnection >> reopen [
 			^ SQLiteClosed new
 				  reason: #closed;
 				  signal: 'the temporary file of SQLite fromBytes: was deleted when the connection was closed: it cannot be reopened' ].
+		callbacks ifNotNil: [ :blocks | blocks checkNotRunning: 'reopen the connection' ].
 		self isOpen
 			ifTrue: [ self closeHandle ]
 			ifFalse: [ self markClosed: #restart ].

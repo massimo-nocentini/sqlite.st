@@ -508,6 +508,29 @@ SQLiteCallbackTest >> testQuitWithAnOperationHeldAsByADebugger [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testReopenFromABlockRefused [
+	"reopen from a block of the connection is refused (SQLiteMisuse) and changes nothing: the statement of the block ends normally with its operation, and the close afterwards closes the one C connection (no leak: the plugin's live connections drop back, the WAL files go)"
+
+	| connection errors liveBefore |
+	connection := self open: 'reopen-block.db'.
+	connection execute: 'PRAGMA journal_mode=WAL'.
+	connection execute: 'CREATE TABLE r(x INTEGER); INSERT INTO r VALUES (1), (2), (3)'.
+	errors := OrderedCollection new.
+	connection createFunction: 'f' arguments: 1 do: [ :x |
+		x = 2 ifTrue: [ errors add: ([ connection reopen ] on: SQLiteError do: [ :e | e class ]) ].
+		x * 10 ].
+	liveBefore := SQLite statistics at: #liveConnections.
+	self assert: ((connection rowsOf: 'SELECT f(x) FROM r ORDER BY x') collect: [ :row | row at: 1 ]) asArray equals: #( 10 20 30 ).
+	self assert: errors asArray equals: { SQLiteMisuse }.
+	self assert: connection isOpen.
+	self deny: connection callbacks hasRunningOperations.
+	self assert: (SQLite statistics at: #liveConnections) equals: liveBefore.
+	connection close.
+	self assert: (SQLite statistics at: #liveConnections) equals: liveBefore - 1.
+	self deny: (self directory / 'reopen-block.db-wal') exists
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testReopenRegistersTheBlocksAgain [
 
 	| connection denied |
