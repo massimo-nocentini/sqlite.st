@@ -260,7 +260,9 @@ SQLiteCallbacks >> prepare: text from: offset timeout: ms info: info [
 			  flags: 0
 			  timeout: ms
 			  info: info
-			  op: op ] ] ensure: [ running remove: entry ifAbsent: [ nil ] ]
+			  op: op ] ] ensure: [
+		  running remove: entry ifAbsent: [ nil ].
+		  SQLiteHandleFinalizer releaseDeferred ]
 ]
 
 { #category : 'registering' }
@@ -393,5 +395,7 @@ SQLiteCallbacks >> step: aStatement into: values max: maxRows limits: words head
 			  limits: words
 			  header: header
 			  wide: wide
-			  op: op ] ] ifCurtailed: [ aStatement callbackExecutionAbandoned ] ] ensure: [ running remove: entry ifAbsent: [ nil ] ]
+			  op: op ] ] ifCurtailed: [ aStatement callbackExecutionAbandoned ] ] ensure: [
+		  running remove: entry ifAbsent: [ nil ].
+		  SQLiteHandleFinalizer releaseDeferred ]
 ]

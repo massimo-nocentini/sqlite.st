@@ -607,6 +607,34 @@ SQLiteCallbackTest >> testResumedWarningReturnsIntoTheBlock [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testStatementCollectedInsideAProgressBlockIsReleasedAfterIt [
+	"A statement collected while a progress block of its connection runs: the plugin refuses its finalizer's release (the connection is the block's), which SQLiteHandleFinalizer keeps and releases when the operation ends, not at the connection's close"
+
+	| holder live before deferredInBlock query |
+	db execute: 'CREATE TABLE big(x INTEGER)'.
+	db execute: 'INSERT INTO big WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300000) SELECT x FROM c'.
+	query := 'SELECT sum(a.x) FROM big a, (SELECT 1 UNION ALL SELECT 2) b'.
+	db execute: query.
+	live := [ SQLite statistics at: #liveStatements ].
+	holder := Array with: (db prepare: 'SELECT 42').
+	before := live value.
+	deferredInBlock := nil.
+	db progressEvery: 1 do: [
+		holder first ifNotNil: [
+			holder at: 1 put: nil.
+			3 timesRepeat: [
+				Smalltalk garbageCollect.
+				(Delay forMilliseconds: 20) wait ].
+			deferredInBlock := SQLiteHandleFinalizer deferred size ].
+		true ].
+	db execute: query.
+	self assert: holder first isNil.
+	self assert: deferredInBlock equals: 1.
+	self assert: SQLiteHandleFinalizer deferred isEmpty.
+	self assert: live value equals: before - 1
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testTerminateTheCallerInsideABlock [
 
 	| entered process |
