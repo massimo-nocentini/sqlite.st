@@ -261,6 +261,42 @@ SQLiteCallbackTest >> testCloseAndReleaseFromABlockRefused [
 ]
 
 { #category : 'tests' }
+SQLiteCallbackTest >> testCloseOfAnOuterOperationIsRefused [
+	"A block of a statement nested in an outer statement of the same connection cannot close the outer operation (CallbackKitError, nothing closed): SQLite's statements end innermost first. The error unwinds the inner statement, then the outer one, and the aborted UPDATE leaves nothing behind (an outer statement aborted under a running inner one would have kept both statements' writes)"
+
+	| connection result errors |
+	connection := self open: 'lifo.db'.
+	connection execute: 'CREATE TABLE u(x INTEGER); CREATE TABLE log(y INTEGER)'.
+	connection execute: 'BEGIN'.
+	1 to: 10 do: [ :i | connection execute: 'INSERT INTO u VALUES (?)' with: { i } ].
+	connection execute: 'COMMIT'.
+	errors := OrderedCollection new.
+	connection createFunction: 'g' arguments: 1 do: [ :x |
+		x = 5 ifTrue: [
+			| operations |
+			operations := connection callbacks runningOperations.
+			errors add: operations size.
+			[ operations first close ] ensure: [
+				errors add: (operations allSatisfy: [ :each | each isLive ]).
+				errors add: connection callbacks runningOperations size ] ].
+		x ].
+	connection createFunction: 'f' arguments: 1 do: [ :x |
+		connection execute: 'INSERT INTO log VALUES (g(?))' with: { x }.
+		x * 10 ].
+	result := [
+	          connection execute: 'UPDATE u SET x = f(x)'.
+	          #updated ]
+		          on: CallbackKitError
+		          do: [ :e | e messageText ].
+	self assert: (result includesSubstring: 'innermost first').
+	self assert: errors asArray equals: #( 2 true 2 ).
+	self deny: connection isInTransaction.
+	self assert: ((connection rowsOf: 'SELECT x FROM u ORDER BY rowid') collect: [ :row | row at: 1 ]) asArray equals: (1 to: 10) asArray.
+	self assert: (connection valueOf: 'SELECT count(*) FROM log') equals: 0.
+	self assert: (connection valueOf: 'PRAGMA integrity_check') equals: 'ok'
+]
+
+{ #category : 'tests' }
 SQLiteCallbackTest >> testCollation [
 
 	| words want |

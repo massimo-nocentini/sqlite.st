@@ -12,10 +12,13 @@ SQLitePrimitives class >> failed: errorCode operation: anOperation [
 
 { #category : '*SQLite-Callbacks' }
 SQLitePrimitives class >> primCallbackClose: anOperation [
-	"The callback kit's: abort the live operation anOperation (SQLite's callbacks are answered with aborts until its call returns) and free it: the answer of that call (an Integer), or nil when it is not live (or without the plugin)"
+	"The callback kit's: abort the live operation anOperation (SQLite's callbacks are answered with aborts until its call returns) and free it: the answer of that call (an Integer), or nil when it is not live (or without the plugin). The plugin refuses (CallbackKitError, anOperation stays live) while an operation of the same connection started inside one of its blocks is live: SQLite's nested statements end innermost first (an outer statement aborted under a running inner one could not roll its writes back)"
 
 	<primitive: 'primitiveCallbackClose' module: 'SQLitePlugin' error: ec>
 	(ec isNil or: [ ec == #'not found' ]) ifTrue: [ ^ nil ].
+	ec == #'inappropriate operation' ifTrue: [
+		^ (CallbackKitError new operation: anOperation) signal:
+			  'a statement of the same connection run by a block of this operation is still running: it must end first (SQLite''s nested statements end innermost first)' ].
 	^ CallbackKitError signal: 'primitiveCallbackClose of the SQLitePlugin failed: ' , ec printString
 ]
 
