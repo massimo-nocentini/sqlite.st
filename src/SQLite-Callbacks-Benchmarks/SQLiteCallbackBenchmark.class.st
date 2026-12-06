@@ -1,7 +1,7 @@
 "
 I measure the image's blocks inside SQLite (the group `Callbacks`) on the VM that runs me, as gate G-C of pharo-vm's Phase 2 specification (section 4.8) asks, and print a table: `SQLiteCallbackBenchmark run`, or `SQLiteCallbackBenchmark new rows: 100000; report`.
 
-- M2, a scalar function: `SELECT f(x) FROM t` over `rows` rows (1,000,000; `t(x INTEGER, y INTEGER, s TEXT)`), `f` = `[ :x | x * 2 ]`, against `SELECT x * 2 FROM t` on the same connection (the same fetch path, through the kit) and on a connection without blocks: T2 is the function's cost per row over the C expression, at most 500 ns;
+- M2, a scalar function: `SELECT f(x) FROM t` over `rows` rows (1,000,000; `t(x INTEGER, y INTEGER, s TEXT)`), `f` = `[ :x | x * 2 ]`, against `SELECT x * 2 FROM t` on a connection without blocks and on the same connection (whose statements all take the kit's path, about 30 ns per row more): T2 is the function's cost per row over the C expression on the connection without blocks, at most 500 ns (the cost over the same connection's `x * 2` is printed too);
 - M3, a collation: `SELECT s FROM t2 ORDER BY s COLLATE c` over `sortRows` rows (100,000 random texts of 8 letters; about 1.5 million comparisons, counted), `c` = `[ :a :b | (a compare: b) - 2 ]`, against `ORDER BY s` (BINARY, in C) and against reading the rows and sorting them in the image (`sort:`): T3 is the time of the collation, at most 0.6 s;
 - M4, an aggregate: `SELECT x % groups, mysum(x) FROM t GROUP BY 1` over `rows` rows in `groups` (1,000) groups, `mysum` = init 0, step `[ :sum :x | sum + x ]`, against `sum(x)`.
 
@@ -93,9 +93,10 @@ SQLiteCallbackBenchmark >> benchFunction: db plain: plain [
 	self add: 'M2 SELECT f(x) FROM t, ' , rows printString , ' rows (ms)' value: function / 1000 unit: 'ms'.
 	self add: 'M2 SELECT x * 2, the same connection (ms)' value: samePath / 1000 unit: 'ms'.
 	self add: 'M2 SELECT x * 2, a connection without blocks (ms)' value: plainPath / 1000 unit: 'ms'.
-	self add: 'M2 function cost over the C expression (ns per row; T2 <= 500)' value: function - samePath * 1000 / rows unit: 'ns'.
+	self add: 'M2 function cost over the C expression without blocks (ns per row; T2 <= 500)' value: function - plainPath * 1000 / rows unit: 'ns'.
+	self add: 'M2 function cost over the same connection''s x * 2 (ns per row)' value: function - samePath * 1000 / rows unit: 'ns'.
 	self add: 'M2 SELECT f(x) with a timeout (every callback timed: the two clocks) (ms)' value: timed / 1000 unit: 'ms'.
-	self verdict: 'T2 function cost per row (ns)' value: function - samePath * 1000 / rows limit: 500
+	self verdict: 'T2 function cost per row (ns)' value: function - plainPath * 1000 / rows limit: 500
 ]
 
 { #category : 'private' }
