@@ -42,6 +42,14 @@ SQLitePrimitives class >> primCallbackInfo [
 ]
 
 { #category : '*SQLite-Callbacks' }
+SQLitePrimitives class >> primCallbackResume: anOperation answer: anObject [
+	"The callback kit's lighter resume (CallbackKitOperation>>#run: sends it after a block answered): anObject is the answer of the pending request of anOperation, a live operation of primStep:...op: or primPrepare:...op:, which goes on without the resend of its 7 arguments (its destinations are kept in anOperation). Answers anOperation at the next request, else what that primitive answers at its end; fails as it would"
+
+	<primitive: 'primitiveCallbackResume' module: 'SQLitePlugin' error: ec>
+	^ self failed: ec operation: anOperation
+]
+
+{ #category : '*SQLite-Callbacks' }
 SQLitePrimitives class >> primCreateCollation: db name: name tag: tag [
 	"Make the block at tag of the connection's registry the collation name (tag 0 removes it): SQLite's code, -4 (a surrogate in the name); or a SQLiteFailure"
 
