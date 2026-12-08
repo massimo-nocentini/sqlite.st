@@ -67,9 +67,10 @@ SQLiteTimeoutTest >> testSliceLetsOtherProcessesRun [
 	done := false.
 	worker := [ [ done ] whileFalse: [ counter := counter + 1. (Delay forMilliseconds: 1) wait ] ] forkAt: Processor activePriority.
 	[
+	"100 rows on every host: a tenth of them, on WebAssembly, can all fit in one slice of 5 ms, which then never yields"
 	db limits: (db limits timeSlice: 5; yourself).
-	rows := (db query: (self slowRows: (self size: 100))) inject: 0 into: [ :n :row | n + 1 ] ] ensure: [ done := true ].
-	self assert: rows equals: (self size: 100).
+	rows := (db query: (self slowRows: 100)) inject: 0 into: [ :n :row | n + 1 ] ] ensure: [ done := true ].
+	self assert: rows equals: 100.
 	self assert: counter > 0 description: 'no other process ran between the batches'
 ]
 
